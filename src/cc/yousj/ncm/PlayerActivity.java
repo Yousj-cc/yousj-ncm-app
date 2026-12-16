@@ -139,7 +139,7 @@ public class PlayerActivity extends Activity {
         brandBox.setOrientation(LinearLayout.VERTICAL);
         brandBox.setPadding(dp(10), 0, 0, 0);
         brandBox.addView(tv("Yousj 播放器", 15, INK, true));
-        brandBox.addView(tv("MP3 · FLAC · MP4 · M4A · OGG", 11, MUTED, false));
+        brandBox.addView(tv("NCM 直接播 · MP3 · FLAC · MP4 · M4A", 11, MUTED, false));
         head.addView(brandBox, new LinearLayout.LayoutParams(0, -2, 1f));
         Button addBtn = pillBtn("＋ 添加文件", INK);
         addBtn.setOnClickListener(v -> pickFiles());
@@ -298,13 +298,15 @@ public class PlayerActivity extends Activity {
 
     void pickFiles() {
         // 优先拉起系统文件管理器（小米澎湃/华为等）选文件，拉不起回退原生 SAF
-        FilePicker.pickFiles(this, REQ_PICK, new String[]{"audio/*", "video/*"});
+        // 不限 mime，.ncm 也能选进来直接播
+        FilePicker.pickFiles(this, REQ_PICK, null);
     }
 
     void handleIncoming(Intent it) {
         if (it == null || svc == null) return;
         Uri u = it.getData();
         if (u == null) return;
+        grant(u); // 持久化授权，关掉 App 再打开列表还在、还能播
         // 同一首已经是当前曲：正在播就别重播，暂停着就续播，真失败过才重试
         PlaybackService.Track cur = svc.current();
         if (cur != null && cur.uri.toString().equals(u.toString())) {
@@ -366,7 +368,7 @@ public class PlayerActivity extends Activity {
     // 「歌手 - 歌名.mp3」拆成 [歌名, 歌手]；拆不出歌手为 null
     static String[] splitTitle(String raw) {
         String s = raw == null ? "" : raw.trim();
-        s = s.replaceFirst("(?i)\\.(mp3|flac|wav|m4a|ogg|aac|mp4|mkv|webm|opus)$", "");
+        s = s.replaceFirst("(?i)\\.(mp3|flac|wav|m4a|ogg|aac|mp4|mkv|webm|opus|ncm)$", "");
         for (String sep : new String[]{" - ", " – ", " — "}) {
             int i = s.indexOf(sep);
             if (i > 0 && i + sep.length() < s.length()) {
@@ -385,7 +387,8 @@ public class PlayerActivity extends Activity {
         }
         String[] parts = splitTitle(t.title);
         titleTv.setText(parts[0].isEmpty() ? t.title : parts[0]);
-        String artist = parts[1] != null ? parts[1] : metaArtist;
+        String artist = t.artist != null && !t.artist.isEmpty() ? t.artist
+            : parts[1] != null ? parts[1] : metaArtist;
         artistTv.setText(artist != null && !artist.trim().isEmpty() ? artist.trim() : "未知歌手");
     }
 
@@ -401,20 +404,44 @@ public class PlayerActivity extends Activity {
         disc.setCover(null);
         final int gen = ++coverGen;
         final Uri uri = t.uri;
+        final boolean isNcm = t.isNcm();
         new Thread(() -> {
             Bitmap bmp = null;
             String artist = null;
-            MediaMetadataRetriever mmr = new MediaMetadataRetriever();
-            try {
-                mmr.setDataSource(PlayerActivity.this, uri);
-                byte[] pic = mmr.getEmbeddedPicture();
-                if (pic != null && pic.length > 0) {
-                    bmp = BitmapFactory.decodeByteArray(pic, 0, pic.length);
+            if (isNcm) {
+                // NCM 封面/歌手从元信息读
+                try {
+                    java.io.InputStream in = "file".equals(uri.getScheme())
+                        ? new java.io.FileInputStream(new java.io.File(uri.getPath()))
+                        : getContentResolver().openInputStream(uri);
+                    if (in != null) {
+                        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                        byte[] buf = new byte[65536]; int n;
+                        while ((n = in.read(buf)) > 0) {
+                            out.write(buf, 0, n);
+                            if (out.size() >= 4 * 1024 * 1024) break;
+                        }
+                        in.close();
+                        MainActivity.Ncm.Meta m = MainActivity.Ncm.parseMeta(out.toByteArray());
+                        if (m != null) {
+                            if (m.cover != null) bmp = BitmapFactory.decodeByteArray(m.cover, 0, m.cover.length);
+                            artist = m.artist;
+                        }
+                    }
+                } catch (Exception ignored) {}
+            } else {
+                MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+                try {
+                    mmr.setDataSource(PlayerActivity.this, uri);
+                    byte[] pic = mmr.getEmbeddedPicture();
+                    if (pic != null && pic.length > 0) {
+                        bmp = BitmapFactory.decodeByteArray(pic, 0, pic.length);
+                    }
+                    artist = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST);
+                } catch (Exception ignored) {
+                } finally {
+                    try { mmr.release(); } catch (Exception ignored) {}
                 }
-                artist = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST);
-            } catch (Exception ignored) {
-            } finally {
-                try { mmr.release(); } catch (Exception ignored) {}
             }
             final Bitmap fb = bmp;
             final String fa = artist;
@@ -462,7 +489,7 @@ public class PlayerActivity extends Activity {
         countTv.setText(svc.playlist.isEmpty() ? "" : "共 " + svc.playlist.size() + " 首");
         listBox.removeAllViews();
         if (svc.playlist.isEmpty()) {
-            TextView empty = tv("还没有歌，点右上角「添加文件」选几首进来", 13.5f, MUTED, false);
+            TextView empty = tv("还没有歌，点右上角「添加文件」选几首进来，.ncm 也能直接播", 13.5f, MUTED, false);
             empty.setGravity(Gravity.CENTER);
             empty.setPadding(dp(16), dp(20), dp(16), dp(20));
             listBox.addView(empty);
@@ -486,17 +513,21 @@ public class PlayerActivity extends Activity {
                 cur ? 11 : 13, cur ? AMBER : MUTED, cur);
             mark.setGravity(Gravity.CENTER);
             row.addView(mark, new LinearLayout.LayoutParams(dp(36), -2));
-            String[] parts = splitTitle(svc.playlist.get(i).title);
+            PlaybackService.Track tr = svc.playlist.get(i);
+            String[] parts = splitTitle(tr.title);
             LinearLayout nameBox = new LinearLayout(this);
             nameBox.setOrientation(LinearLayout.VERTICAL);
             nameBox.setPadding(dp(10), 0, 0, 0);
-            TextView name = tv(parts[0].isEmpty() ? svc.playlist.get(i).title : parts[0],
-                15, cur ? AMBER : INK, cur);
+            TextView name = tv(parts[0].isEmpty() ? tr.title : parts[0],
+                15, tr.invalid ? MUTED : cur ? AMBER : INK, cur);
             name.setMaxLines(1);
             name.setEllipsize(TextUtils.TruncateAt.END);
             nameBox.addView(name);
-            if (parts[1] != null) {
-                TextView sub = tv(parts[1], 12, MUTED, false);
+            String subArtist = tr.artist != null && !tr.artist.isEmpty() ? tr.artist : parts[1];
+            if (tr.invalid) subArtist = "文件没了" + (subArtist != null ? " · " + subArtist : "");
+            else if (tr.isNcm()) subArtist = "NCM" + (subArtist != null ? " · " + subArtist : "");
+            if (subArtist != null) {
+                TextView sub = tv(subArtist, 12, tr.invalid ? ERR : MUTED, false);
                 sub.setMaxLines(1);
                 sub.setEllipsize(TextUtils.TruncateAt.END);
                 nameBox.addView(sub);
@@ -507,7 +538,25 @@ public class PlayerActivity extends Activity {
                     svc.playing ? AMBER : MUTED, false);
                 row.addView(tag);
             }
+            // 去掉这首：只移出播放列表，不删手机里的文件
+            TextView del = tv("✕", 16, MUTED, false);
+            del.setGravity(Gravity.CENTER);
+            del.setContentDescription("从播放列表去掉");
+            del.setPadding(dp(10), dp(8), dp(2), dp(8));
+            del.setOnClickListener(v -> {
+                if (svc != null) {
+                    svc.removeAt(idx);
+                    android.widget.Toast.makeText(this, "已从播放列表去掉（文件还在）",
+                        android.widget.Toast.LENGTH_SHORT).show();
+                    refresh();
+                }
+            });
+            row.addView(del);
             row.setOnClickListener(v -> { if (svc != null) svc.playAt(idx); });
+            row.setOnLongClickListener(v -> {
+                if (svc != null) { svc.removeAt(idx); refresh(); }
+                return true;
+            });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(58));
             lp.leftMargin = dp(6); lp.rightMargin = dp(6);
             listBox.addView(row, lp);
@@ -538,6 +587,7 @@ public class PlayerActivity extends Activity {
 
     @Override protected void onPause() {
         super.onPause();
+        if (svc != null) svc.saveState(); // 保持上次的样子
         handler.removeCallbacks(ticker);
         if (spin != null && spin.isStarted() && !spin.isPaused()) spin.pause();
     }
