@@ -1638,7 +1638,7 @@ public class MainActivity extends Activity {
                             .setNegativeButton("以后再说", null)
                             .show();
                     } else {
-                        toast("已是最新版 v1.4.1");
+                        toast("已是最新版" + (verName.isEmpty() ? "" : " v" + verName));
                     }
                 });
             } catch (Exception e) {
