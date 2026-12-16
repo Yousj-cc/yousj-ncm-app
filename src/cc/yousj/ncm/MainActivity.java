@@ -608,6 +608,15 @@ public class MainActivity extends Activity {
         j.stateTv = tv(j.msg, 12.5f, MUTED, false);
         j.stateTv.setGravity(Gravity.END);
         row.addView(j.stateTv);
+        Button playBtn = new Button(this);
+        playBtn.setText("播放");
+        playBtn.setTextSize(13); playBtn.setAllCaps(false);
+        playBtn.setTextColor(AMBER); playBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        playBtn.setBackground(bg(CARD2, 12, LINE, 1));
+        playBtn.setOnClickListener(v -> playJobDirect(j));
+        LinearLayout.LayoutParams plLp = new LinearLayout.LayoutParams(dp(52), dp(36));
+        plLp.leftMargin = dp(10);
+        row.addView(playBtn, plLp);
         Button stemBtn = new Button(this);
         stemBtn.setText("分轨");
         stemBtn.setTextSize(13); stemBtn.setAllCaps(false);
@@ -656,6 +665,16 @@ public class MainActivity extends Activity {
                 if (bmp != null) j.coverIv.setImageBitmap(bmp);
             } catch (Exception ignored) {}
         }
+    }
+
+    // 扫描到的 NCM 直接进播放器播（本地解密到缓存，不用先转换）
+    void playJobDirect(Job j) {
+        Intent it = new Intent(this, PlayerActivity.class);
+        it.setData(j.uri);
+        String t = j.title != null && !j.title.isEmpty() ? j.title : stripExt(j.name);
+        it.putExtra("title", j.name.toLowerCase(Locale.ROOT).endsWith(".ncm") ? t + ".ncm" : j.name);
+        it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        startActivity(it);
     }
 
     void openOut(Job j) {
@@ -1151,13 +1170,13 @@ public class MainActivity extends Activity {
         TextView h = tv("音乐播放器", 22, INK, true);
         h.setIncludeFontPadding(false);
         root.addView(h, marginTop(16));
-        TextView d = tv("播放 MP4 / MP3 / FLAC / WAV / M4A，可暂停、单曲循环、列表循环，后台播放带通知栏控制。", 13, MUTED, false);
+        TextView d = tv("NCM 可直接播放（不用先转换），也播 MP4 / MP3 / FLAC / WAV / M4A。可暂停、单曲循环、列表循环，播放列表关掉 App 再打开还在，每首可去掉。", 13, MUTED, false);
         d.setLineSpacing(dp(3), 1f); d.setPadding(0, dp(7), 0, 0);
         root.addView(d);
         Button open = bigButton("打开播放器", AMBER, BG);
         open.setOnClickListener(v -> startActivity(new Intent(this, PlayerActivity.class)));
         root.addView(open, marginTop(14));
-        root.addView(sectionLabel("已转换的歌"), marginTop(16));
+        root.addView(sectionLabel("已转换的歌 / 扫描到的 NCM"), marginTop(16));
         playerListBox = new LinearLayout(this);
         playerListBox.setOrientation(LinearLayout.VERTICAL);
         root.addView(playerListBox, marginTop(8));
@@ -1168,22 +1187,28 @@ public class MainActivity extends Activity {
         playerListBox.removeAllViews();
         int shown = 0;
         for (Job j : jobs) {
-            if (j.state != 2) continue;
+            boolean isNcmJob = j.name.toLowerCase(Locale.ROOT).endsWith(".ncm");
+            if (j.state != 2 && !isNcmJob) continue;
             final Job job = j;
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setBackground(bg(CARD, 13, LINE, 1));
             row.setPadding(dp(14), dp(11), dp(14), dp(11));
-            TextView t = tv(j.outName != null ? j.outName : j.title, 14, INK, false);
+            TextView t = tv(j.state == 2 && j.outName != null ? j.outName
+                : (j.title != null ? j.title : j.name) + (isNcmJob && j.state != 2 ? "（NCM 直接播）" : ""), 14, INK, false);
             t.setMaxLines(1); t.setEllipsize(android.text.TextUtils.TruncateAt.END);
             row.addView(t, new LinearLayout.LayoutParams(0, -2, 1f));
             row.addView(tv("播放", 12.5f, AMBER, true));
-            row.setOnClickListener(v -> { if (job.outUri != null) openOut(job); else toast("先在 NCM 页点保存，再播放"); });
+            row.setOnClickListener(v -> {
+                if (job.outUri != null) openOut(job);
+                else if (job.name.toLowerCase(Locale.ROOT).endsWith(".ncm")) playJobDirect(job);
+                else toast("先在 NCM 页点保存，再播放");
+            });
             playerListBox.addView(row, marginTop(shown > 0 ? 8 : 0));
             shown++;
         }
-        if (shown == 0) playerListBox.addView(tv("还没有转换好的歌。先去 NCM 页转换一首，或点上面打开播放器选文件。", 13, MUTED, false));
+        if (shown == 0) playerListBox.addView(tv("还没有歌。NCM 页扫描到的 .ncm 会出现在这里点开直接播，或点上面打开播放器选文件。", 13, MUTED, false));
     }
 
     void selectForStems(Job j) {
