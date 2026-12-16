@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="cc.yousj.ncmconverter"
+    android:versionCode="8" android:versionName="1.4.0">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+    <!-- 包可见性：能 resolve 到厂商系统文件管理器（小米澎湃/华为等） -->
+    <queries>
+        <package android:name="com.miui.globalFileexplorer"/>
+        <package android:name="com.android.fileexplorer"/>
+        <package android:name="com.miui.fileexplorer"/>
+        <package android:name="com.huawei.hidisk"/>
+        <package android:name="com.huawei.filemanager"/>
+        <package android:name="com.hihonor.hidisk"/>
+        <package android:name="com.hihonor.filemanager"/>
+        <package android:name="com.coloros.filemanager"/>
+        <package android:name="com.oppo.filemanager"/>
+        <package android:name="com.vivo.filemanager"/>
+        <package android:name="com.bbk.filemanager"/>
+        <package android:name="com.sec.android.app.myfiles"/>
+        <package android:name="com.oneplus.filemanager"/>
+        <package android:name="com.realme.filemanager"/>
+        <package android:name="com.transsion.filemanager"/>
+        <package android:name="com.letv.android.filemanager"/>
+        <package android:name="com.meizu.filemanager"/>
+        <package android:name="com.lenovo.FileBrowser"/>
+        <package android:name="com.asus.filemanager"/>
+        <package android:name="com.sonyericsson.organizer"/>
+        <package android:name="com.lge.filemanager"/>
+        <package android:name="com.htc.filemanager"/>
+        <package android:name="com.motorola.filemanager"/>
+        <intent><action android:name="android.intent.action.GET_CONTENT"/><data android:mimeType="*/*"/></intent>
+        <intent><action android:name="android.intent.action.OPEN_DOCUMENT"/><data android:mimeType="*/*"/></intent>
+        <intent><action android:name="android.intent.action.OPEN_DOCUMENT_TREE"/></intent>
+    </queries>
+    <application android:label="Yousj 音乐转换器" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round"
+        android:theme="@style/AppTheme" android:usesCleartextTraffic="false"
+        android:requestLegacyExternalStorage="true">
+        <activity android:name="cc.yousj.ncm.MainActivity" android:exported="true" android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+            <intent-filter android:label="用 Yousj 音乐转换器打开">
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="content"/>
+                <data android:scheme="file"/>
+                <data android:mimeType="*/*"/>
+                <data android:pathPattern=".*\\.ncm"/>
+            </intent-filter>
+        </activity>
+    <activity android:name="cc.yousj.ncm.PlayerActivity" android:exported="true" android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter android:label="用 Yousj 播放器打开">
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="content"/>
+                <data android:scheme="file"/>
+                <data android:mimeType="audio/*"/>
+                <data android:mimeType="video/*"/>
+            </intent-filter>
+        </activity>
+        <service android:name="cc.yousj.ncm.PlaybackService" android:exported="false"
+            android:foregroundServiceType="mediaPlayback"/>
+        <provider android:name="cc.yousj.ncm.ApkProvider"
+            android:authorities="cc.yousj.ncmconverter.apkprovider"
+            android:exported="false" android:grantUriPermissions="true"/>
+    </application>
+</manifest>
