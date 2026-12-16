@@ -302,7 +302,7 @@ public class PlaybackService extends Service {
         String nTitle = t != null ? t.title.replaceAll("(?i)\\.(mp3|flac|wav|m4a|mp4|ogg|opus|webm)$", "") : "Yousj 播放器";
         b.setContentTitle(nTitle)
          .setContentText(error != null && !playing ? error : playing ? "播放中" : "已暂停")
-         .setSmallIcon(android.R.drawable.ic_media_play)
+         .setSmallIcon(smallIcon()) // 小图标不用播放三角，免得小米超级岛把它叠在封面右下角
          .setContentIntent(openPi)
          .setOngoing(true)
          .setOnlyAlertOnce(true)
@@ -320,6 +320,11 @@ public class PlaybackService extends Service {
                 .setShowActionsInCompactView(0, 1, 2));
         } catch (Exception ignored) {}
         return b.build();
+    }
+
+    int smallIcon() {
+        int id = getResources().getIdentifier("ic_launcher", "mipmap", getPackageName());
+        return id != 0 ? id : android.R.drawable.stat_sys_headset;
     }
 
     PendingIntent actionPi(String action, int code) {

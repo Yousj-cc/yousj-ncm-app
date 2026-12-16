@@ -186,7 +186,7 @@ public class MainActivity extends Activity {
         LinearLayout headRight = new LinearLayout(this);
         headRight.setOrientation(LinearLayout.HORIZONTAL);
         headRight.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        TextView ver = tv("v1.4.0", 12, MUTED, false);
+        TextView ver = tv("v1.4.1", 12, MUTED, false);
         headRight.addView(ver);
         updateBtn = new Button(this);
         updateBtn.setText("检查更新");
@@ -1613,7 +1613,7 @@ public class MainActivity extends Activity {
                             .setNegativeButton("以后再说", null)
                             .show();
                     } else {
-                        toast("已是最新版 v1.4.0");
+                        toast("已是最新版 v1.4.1");
                     }
                 });
             } catch (Exception e) {
