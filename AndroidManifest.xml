@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="cc.yousj.ncmconverter"
-    android:versionCode="9" android:versionName="1.4.1">
+    android:versionCode="10" android:versionName="1.4.2">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
@@ -66,6 +66,8 @@
                 <data android:scheme="file"/>
                 <data android:mimeType="audio/*"/>
                 <data android:mimeType="video/*"/>
+                <data android:mimeType="*/*"/>
+                <data android:pathPattern=".*\\.ncm"/>
             </intent-filter>
         </activity>
         <service android:name="cc.yousj.ncm.PlaybackService" android:exported="false"
