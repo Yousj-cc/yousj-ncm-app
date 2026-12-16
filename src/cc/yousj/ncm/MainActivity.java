@@ -103,12 +103,11 @@ public class MainActivity extends Activity {
     LinearLayout stemsBox, stemsResultsBox;
     TextView stemsSelTv, stemsStatusTv;
     ProgressBar stemsProgress;
-    Button stemsStartBtn, stemsSaveAllBtn, convertSurroundBtn;
+    Button stemsStartBtn, stemsSaveAllBtn;
     Job stemsSelected;
     int stemsFormat = 0; // STEM_FMTS 下标
     int stemsQuality = 0; //0 standard 1 max
     boolean stemsEnhance = true;
-    boolean convertSurround = false;
     volatile boolean stemsRunning = false;
     final List<StemFile> stemFiles = new ArrayList<>();
     static final String API_BASE = "https://yousj.cc/tools/audio/api";
@@ -268,13 +267,10 @@ public class MainActivity extends Activity {
             pageConvert.addView(chips, marginTop(r == 0 ? 10 : 8));
         }
         refreshChips();
-        // 增强 + 环绕：开关行（默认关）
+        // 增强开关行（默认关）
         convertEnhanceBtn = toggleRow("音质增强", "Yousj Enhance · 开了多给一份增强版，原版保留");
         convertEnhanceBtn.setOnClickListener(v -> { if (!running) { convertEnhance = !convertEnhance; refreshConvertToggles(); } });
         pageConvert.addView(convertEnhanceBtn, marginTop(14));
-        convertSurroundBtn = toggleRow("360° 环绕声", "声音在耳边绕转 · 单独出一份环绕版");
-        convertSurroundBtn.setOnClickListener(v -> { if (!running) { convertSurround = !convertSurround; refreshConvertToggles(); } });
-        pageConvert.addView(convertSurroundBtn, marginTop(8));
         refreshConvertToggles();
 
         // 操作按钮
@@ -330,7 +326,7 @@ public class MainActivity extends Activity {
         buildPlayerSection(pagePlayer);
         showPage(0);
 
-        TextView foot = tv("仅处理你自己拥有的文件 · 分轨/环绕走云端，处理完自动删除\n闽ICP备2024081644号-2 · yousj@yousj.cc", 12, MUTED, false);
+        TextView foot = tv("仅处理你自己拥有的文件 · 分轨走云端，处理完自动删除\n闽ICP备2024081644号-2 · yousj@yousj.cc", 12, MUTED, false);
         foot.setGravity(Gravity.CENTER);
         root.addView(foot, marginTop(24));
 
@@ -702,7 +698,7 @@ public class MainActivity extends Activity {
                 j.state = 1; j.msg = "转换中";
                 runOnUiThread(() -> refreshRow(j));
                 try {
-                    if (convertEnhance || convertSurround || mode >= 3) convertCloudOne(j, mode);
+                    if (convertEnhance || mode >= 3) convertCloudOne(j, mode);
                     else convertOne(j, mode);
                     j.state = 2; j.msg = "完成 · 待保存"; ok++;
                 } catch (Exception e) {
@@ -952,7 +948,7 @@ public class MainActivity extends Activity {
         return 0;
     }
 
-    // ---------- ② AI 分轨（云端后端）+ 360° 环绕声 ----------
+    // ---------- ② AI 分轨（云端后端） ----------
     Button segTab(String label, int idx) {
         Button b = new Button(this);
         b.setText(label); b.setTextSize(14); b.setAllCaps(false);
@@ -1002,7 +998,6 @@ public class MainActivity extends Activity {
     }
     void refreshConvertToggles() {
         styleToggle(convertEnhanceBtn, convertEnhance);
-        styleToggle(convertSurroundBtn, convertSurround);
     }
 
     interface IntSetter { void set(int v); }
@@ -1245,7 +1240,6 @@ public class MainActivity extends Activity {
                 fields.put("format", fmt);
                 fields.put("enhance", stemsEnhance ? "1" : "0");
                 fields.put("quality", stemsQuality == 1 ? "max" : "standard");
-                fields.put("surround", "0"); // 360环绕只在转换页，分轨不出环绕版
                 String jid;
                 if (job.name.toLowerCase(Locale.ROOT).endsWith(".ncm")) {
                     runOnUiThread(() -> {
@@ -1446,8 +1440,8 @@ public class MainActivity extends Activity {
         return Uri.fromFile(f);
     }
 
-    // 云端转换：新格式(MP3/FLAC/MP4/OGG/OPUS/WEBM)或开增强/环绕时走后端
-    // 结果原版+增强版+环绕版全部下载，手动保存时一起存
+    // 云端转换：新格式(MP3/FLAC/MP4/OGG/OPUS/WEBM)或开增强时走后端
+    // 结果原版+增强版全部下载，手动保存时一起存
     void convertCloudOne(Job j, int mode) throws Exception {
         String fmt;
         if (mode == 1) fmt = "wav";
@@ -1461,7 +1455,6 @@ public class MainActivity extends Activity {
         Map<String, String> fields = new LinkedHashMap<>();
         fields.put("format", fmt);
         fields.put("enhance", convertEnhance ? "1" : "0");
-        fields.put("surround", convertSurround ? "1" : "0");
         runOnUiThread(() -> { j.msg = "上传云端转换中"; refreshRow(j); });
         String jid = uploadJob("/convert", j.uri, j.name, fields);
         JSONObject done = pollJob(jid, (pct, msg) -> runOnUiThread(() -> {
