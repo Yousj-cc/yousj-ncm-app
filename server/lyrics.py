@@ -35,15 +35,40 @@ def main():
     if audio.size < 16000:
         raise SystemExit('audio too short')
     model = WhisperModel(MODEL_DIR, device='cpu', compute_type='int8', cpu_threads=4)
+    # 保留伴唱/语气词（oh/ow/ooh/yeah）：关 VAD 防短语气词被切掉，
+    # 提示词明说要逐字转写伴唱，词级时间戳让每行跟演唱对齐
     segments, info = model.transcribe(
-        audio, beam_size=5, vad_filter=True,
-        vad_parameters={'min_silence_duration_ms': 500},
-        condition_on_previous_text=False)
+        audio, beam_size=5, vad_filter=False,
+        condition_on_previous_text=False,
+        word_timestamps=True,
+        no_speech_threshold=0.3,
+        log_prob_threshold=-1.5,
+        initial_prompt=('Song lyrics transcribed word for word, including '
+                        'backing vocals and interjections like oh, ooh, ow, '
+                        'yeah, uh, ah, hey.'))
     lines = []
     for seg in segments:
-        text = (seg.text or '').strip()
-        if text:
-            lines.append(fmt_ts(seg.start) + text)
+        words = getattr(seg, 'words', None) or []
+        if words:
+            # 按词切行：停顿超过 0.9 秒或一行满 9 个词就换行，时间戳取首词
+            cur, cur_start, prev_end = [], None, None
+            for w in words:
+                token = (w.word or '').strip()
+                if not token:
+                    continue
+                if cur and (w.start - prev_end > 0.9 or len(cur) >= 9):
+                    lines.append(fmt_ts(cur_start) + ' '.join(cur))
+                    cur, cur_start = [], None
+                if cur_start is None:
+                    cur_start = w.start
+                cur.append(token)
+                prev_end = w.end
+            if cur:
+                lines.append(fmt_ts(cur_start) + ' '.join(cur))
+        else:
+            text = (seg.text or '').strip()
+            if text:
+                lines.append(fmt_ts(seg.start) + text)
     if not lines:
         raise SystemExit('no speech recognized')
     with open(out, 'w', encoding='utf-8') as f:

@@ -1716,7 +1716,7 @@ public class MainActivity extends Activity {
         static final byte[] CORE_KEY = {0x68,0x7A,0x48,0x52,0x41,0x6D,0x73,0x6F,0x35,0x6B,0x49,0x6E,0x62,0x61,0x78,0x57};
         static final byte[] META_KEY = {0x23,0x31,0x34,0x6C,0x6A,0x6B,0x5F,0x21,0x5C,0x5D,0x26,0x30,0x55,0x3C,0x27,0x28};
 
-        static class Meta { String title, artist, album, format; byte[] cover; }
+        static class Meta { String title, artist, album, format, albumPic; byte[] cover; }
         static class Result { byte[] audio; String format; Meta meta; }
 
         static byte[] aesEcbDecrypt(byte[] key, byte[] data) throws Exception {
@@ -1765,6 +1765,7 @@ public class MainActivity extends Activity {
                     h.meta.title = o.optString("musicName", null);
                     h.meta.album = o.optString("album", null);
                     h.meta.format = o.optString("format", null);
+                    h.meta.albumPic = o.optString("albumPic", null);
                     JSONArray artists = o.optJSONArray("artist");
                     if (artists != null && artists.length() > 0) {
                         StringBuilder sb = new StringBuilder();

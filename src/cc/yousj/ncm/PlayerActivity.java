@@ -35,6 +35,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.animation.DecelerateInterpolator;
 import android.view.animation.LinearInterpolator;
 import android.widget.Button;
 import android.widget.ImageView;
@@ -89,6 +90,11 @@ public class PlayerActivity extends Activity {
     int lyricIndex = -1;
     String lyricsUri = null;
     int lyricsGen = 0;
+    boolean lyricsLoaded = false;
+    long lyricsFailAt = 0;
+    long lyricOffsetMs = 0;      // 用户微调：正数=歌词提前显示
+    long lyricTagOffsetMs = 0;   // LRC 自带 [offset:] 标签
+    TextView offsetTv;
     boolean recognizing = false;
     String coverUri = null;
     String metaArtist = null;
@@ -167,14 +173,13 @@ public class PlayerActivity extends Activity {
         head.addView(addBtn, new LinearLayout.LayoutParams(-2, dp(38)));
         root.addView(head);
 
-        // 封面
+        // 唱片机：黑胶大盘 + 中心封面 + 唱臂（播放搭上、暂停移开，盘面带封面转）
         disc = new DiscView(this);
-        LinearLayout.LayoutParams discLp = new LinearLayout.LayoutParams(dp(252), dp(252));
-        discLp.gravity = Gravity.CENTER_HORIZONTAL;
-        discLp.topMargin = dp(30);
+        LinearLayout.LayoutParams discLp = new LinearLayout.LayoutParams(-1, dp(308));
+        discLp.topMargin = dp(14);
         root.addView(disc, discLp);
-        spin = ObjectAnimator.ofFloat(disc, "rotation", 0f, 360f);
-        spin.setDuration(16000);
+        spin = ObjectAnimator.ofFloat(disc, "discAngle", 0f, 360f);
+        spin.setDuration(18000);
         spin.setRepeatCount(ValueAnimator.INFINITE);
         spin.setInterpolator(new LinearInterpolator());
 
@@ -183,7 +188,7 @@ public class PlayerActivity extends Activity {
         titleTv.setGravity(Gravity.CENTER);
         titleTv.setMaxLines(2);
         titleTv.setEllipsize(TextUtils.TruncateAt.END);
-        LinearLayout.LayoutParams titleLp = mt(26);
+        LinearLayout.LayoutParams titleLp = mt(8);
         root.addView(titleTv, titleLp);
         artistTv = tv("添加文件开始播放", 14, MUTED, false);
         artistTv.setGravity(Gravity.CENTER);
@@ -269,6 +274,27 @@ public class PlayerActivity extends Activity {
         root.addView(lyricsHead, mt(26));
         lyricsStatus = tv("", 12, MUTED, false);
         root.addView(lyricsStatus, mt(6));
+        // 歌词时间校准：提前/延后 0.5 秒，按歌记住
+        LinearLayout offsetRow = new LinearLayout(this);
+        offsetRow.setOrientation(LinearLayout.HORIZONTAL);
+        offsetRow.setGravity(Gravity.CENTER_VERTICAL);
+        offsetRow.addView(tv("歌词校准", 12, MUTED, false));
+        Button earlyBtn = pillBtn("提前 0.5s", INK);
+        earlyBtn.setOnClickListener(v -> adjustLyricOffset(500));
+        LinearLayout.LayoutParams obLp = new LinearLayout.LayoutParams(-2, dp(34));
+        obLp.leftMargin = dp(10);
+        offsetRow.addView(earlyBtn, obLp);
+        Button lateBtn = pillBtn("延后 0.5s", INK);
+        lateBtn.setOnClickListener(v -> adjustLyricOffset(-500));
+        LinearLayout.LayoutParams obLp2 = new LinearLayout.LayoutParams(-2, dp(34));
+        obLp2.leftMargin = dp(8);
+        offsetRow.addView(lateBtn, obLp2);
+        offsetTv = tv("", 12, AMBER, false);
+        LinearLayout.LayoutParams otLp = new LinearLayout.LayoutParams(-2, -2);
+        otLp.leftMargin = dp(10);
+        offsetRow.addView(offsetTv, otLp);
+        root.addView(offsetRow, mt(8));
+        updateOffsetLabel();
         lyricsScroll = new ScrollView(this);
         lyricsScroll.setVerticalScrollBarEnabled(false);
         lyricsScroll.setBackground(bg(CARD, 18, LINE, 1));
@@ -441,6 +467,37 @@ public class PlayerActivity extends Activity {
         artistTv.setText(artist != null && !artist.trim().isEmpty() ? artist.trim() : "未知歌手");
     }
 
+    // 原图高清解码：不预缩略，超大图才降采样到 1600px 级别防爆内存
+    static Bitmap decodeCover(byte[] data) {
+        if (data == null || data.length == 0) return null;
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(data, 0, data.length, bounds);
+        BitmapFactory.Options opt = new BitmapFactory.Options();
+        opt.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        int sample = 1;
+        while (bounds.outWidth / (sample * 2) >= 1600
+                && bounds.outHeight / (sample * 2) >= 1600) sample *= 2;
+        opt.inSampleSize = sample;
+        return BitmapFactory.decodeByteArray(data, 0, data.length, opt);
+    }
+
+    // 网易云专辑图链接带尺寸参数时要最大图（param=1200y1200）
+    Bitmap fetchBigCover(String albumPic) {
+        if (albumPic == null || !albumPic.startsWith("http")) return null;
+        String url = albumPic.replaceFirst("(?i)[?&]param=[^&]*", "");
+        url += (url.contains("?") ? "&" : "?") + "param=1200y1200";
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(10000); c.setReadTimeout(20000);
+            c.setRequestProperty("User-Agent", "YousjNCM/1.4.5 (yousj.cc)");
+            if (c.getResponseCode() != 200) return null;
+            return decodeCover(readAll(c.getInputStream()));
+        } catch (Exception e) { return null; }
+        finally { if (c != null) c.disconnect(); }
+    }
+
     void ensureCover(PlaybackService.Track t) {
         if (t == null) {
             coverUri = null; metaArtist = null; coverGen++;
@@ -473,8 +530,13 @@ public class PlayerActivity extends Activity {
                         in.close();
                         MainActivity.Ncm.Meta m = MainActivity.Ncm.parseMeta(out.toByteArray());
                         if (m != null) {
-                            if (m.cover != null) bmp = BitmapFactory.decodeByteArray(m.cover, 0, m.cover.length);
+                            if (m.cover != null) bmp = decodeCover(m.cover);
                             artist = m.artist;
+                            // NCM 内嵌封面常是小图：有专辑大图链接就取最大尺寸
+                            Bitmap big = fetchBigCover(m.albumPic);
+                            if (big != null && (bmp == null
+                                    || big.getWidth() * big.getHeight()
+                                        > bmp.getWidth() * bmp.getHeight())) bmp = big;
                         }
                     }
                 } catch (Exception ignored) {}
@@ -483,9 +545,7 @@ public class PlayerActivity extends Activity {
                 try {
                     mmr.setDataSource(PlayerActivity.this, uri);
                     byte[] pic = mmr.getEmbeddedPicture();
-                    if (pic != null && pic.length > 0) {
-                        bmp = BitmapFactory.decodeByteArray(pic, 0, pic.length);
-                    }
+                    if (pic != null && pic.length > 0) bmp = decodeCover(pic);
                     artist = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST);
                 } catch (Exception ignored) {
                 } finally {
@@ -501,6 +561,10 @@ public class PlayerActivity extends Activity {
                 metaArtist = fa;
                 disc.setCover(fb);
                 updateTitleTexts();
+                if (!lyricsLoaded && !recognizing && svc.current() != null) {
+                    lyricsFailAt = 0;
+                    ensureLyrics(svc.current());
+                }
             });
         }).start();
     }
@@ -513,17 +577,29 @@ public class PlayerActivity extends Activity {
                 .digest(uri.getBytes(StandardCharsets.UTF_8));
             StringBuilder sb = new StringBuilder();
             for (byte b : h) sb.append(String.format(Locale.ROOT, "%02x", b));
-            File dir = new File(getFilesDir(), "lyrics");
+            File dir = new File(getFilesDir(), "lyrics-v2");
             dir.mkdirs();
             return new File(dir, sb + ".lrc");
         } catch (Exception e) { return null; }
     }
 
+    // 剥掉分轨/版本后缀再查歌词：--vocals、--accompaniment、(Acapella)、【纯人声】等
     static String cleanSongName(String name) {
-        String s = name == null ? "" : name;
-        s = s.replaceAll("(?i)\\s*--\\s*(vocals|accompaniment|instrumental|drum beat|bass).*", "");
-        s = s.replaceAll("(?i)\\s*\\((acapella|instrumental|纯人声|纯伴奏|伴奏|人声)[^)]*\\)", "");
-        return s.trim();
+        String s = name == null ? "" : name.trim();
+        s = s.replace('_', ' ');
+        s = s.replaceFirst("^\\d{1,3}[.、\\s-]+", "");           // 曲目号
+        s = s.replaceAll("(?i)\\s*--.*$", "");                    // --vocals 等一切双横线后缀
+        s = s.replaceAll("(?i)\\s*-\\s*(vocals?|accompaniment|instrumental|drum beat|bass|enhanced|acapella)\\b.*$", "");
+        s = s.replaceAll("(?i)\\s*[(（\\[【][^)）\\]】]*(acapella|instrumental|vocals?|纯人声|纯伴奏|伴奏|人声|enhanced)[^)）\\]】]*[)）\\]】]", "");
+        s = s.replaceAll("(?i)\\s+(acapella|instrumental|纯人声|纯伴奏)\\s*$", "");
+        return s.replaceAll("\\s+", " ").trim();
+    }
+
+    static String cleanArtistName(String name) {
+        String s = name == null ? "" : name.trim();
+        if (s.equals("未知歌手") || s.equalsIgnoreCase("unknown")
+                || s.equalsIgnoreCase("unknown artist")) return "";
+        return cleanSongName(s);
     }
 
     void ensureLyrics(PlaybackService.Track t) {
@@ -535,8 +611,17 @@ public class PlayerActivity extends Activity {
             return;
         }
         String key = t.uri.toString();
-        if (key.equals(lyricsUri)) return;
+        if (key.equals(lyricsUri)) {
+            // 上次没查到不长期挡住：隔 20 秒后刷新/回前台自动重试
+            if (lyricsLoaded || recognizing
+                    || System.currentTimeMillis() - lyricsFailAt < 20000) return;
+        }
         lyricsUri = key;
+        lyricsLoaded = false;
+        lyricTagOffsetMs = 0;
+        lyricOffsetMs = getSharedPreferences("lyrics_offset", MODE_PRIVATE)
+            .getLong(key, 0);
+        updateOffsetLabel();
         final int gen = ++lyricsGen;
         recognizing = false;
         lyricsBtn.setEnabled(true);
@@ -544,8 +629,10 @@ public class PlayerActivity extends Activity {
         showLyrics(null, "正在查同步歌词…");
         String[] parts = splitTitle(t.title);
         final String song = cleanSongName(parts[0]);
-        final String artist = t.artist != null && !t.artist.isEmpty() ? t.artist
-            : parts[1] != null ? parts[1] : "";
+        final String artist = cleanArtistName(
+            t.artist != null && !t.artist.isEmpty() ? t.artist
+            : parts[1] != null ? parts[1]
+            : metaArtist != null ? metaArtist : "");
         final int durSec = svc != null ? svc.getDuration() / 1000 : 0;
         new Thread(() -> {
             String lrc = null, source = null;
@@ -561,10 +648,32 @@ public class PlayerActivity extends Activity {
             final String fl = lrc, fs = source;
             runOnUiThread(() -> {
                 if (gen != lyricsGen) return;
-                if (fl != null) showLyrics(fl, fs);
-                else showLyrics(null, "没查到同步歌词，点「识别歌词」用模型听一遍生成");
+                if (fl != null) { lyricsLoaded = true; showLyrics(fl, fs); }
+                else {
+                    lyricsFailAt = System.currentTimeMillis();
+                    showLyrics(null, "没查到同步歌词，点「识别歌词」用模型听一遍生成");
+                }
             });
         }).start();
+    }
+
+    void updateOffsetLabel() {
+        if (offsetTv == null) return;
+        long total = lyricOffsetMs + lyricTagOffsetMs;
+        offsetTv.setText(total == 0 ? "已对齐"
+            : String.format(Locale.ROOT, "%s %.1fs", total > 0 ? "提前" : "延后",
+                Math.abs(total) / 1000.0));
+    }
+
+    void adjustLyricOffset(long delta) {
+        lyricOffsetMs = Math.max(-10000, Math.min(10000, lyricOffsetMs + delta));
+        if (lyricsUri != null) {
+            getSharedPreferences("lyrics_offset", MODE_PRIVATE).edit()
+                .putLong(lyricsUri, lyricOffsetMs).apply();
+        }
+        updateOffsetLabel();
+        lyricIndex = -1;
+        updateProgress();
     }
 
     void saveLyricsCache(File cache, String lrc) {
@@ -587,40 +696,87 @@ public class PlayerActivity extends Activity {
         try {
             c = (HttpURLConnection) new URL(url).openConnection();
             c.setConnectTimeout(15000); c.setReadTimeout(30000);
-            c.setRequestProperty("User-Agent", "YousjNCM/1.4.4 (yousj.cc)");
+            c.setRequestProperty("User-Agent", "YousjNCM/1.4.5 (yousj.cc)");
             if (c.getResponseCode() != 200) return null;
             return new String(readAll(c.getInputStream()), StandardCharsets.UTF_8);
         } catch (Exception e) { return null; }
         finally { if (c != null) c.disconnect(); }
     }
 
+    static int lyricLineCount(String lrc) {
+        int n = 0;
+        for (String line : lrc.split("\n")) if (line.trim().length() > 10) n++;
+        return n;
+    }
+
+    // 伴唱/语气词计数：oh、ow、ooh、yeah、uh 等，越全越优先
+    static int interjectionCount(String lrc) {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+            .compile("(?i)\\b(oh+|ow+|ooh+|yeah|uh+|ah+|hey|woo+|la la|na na)\\b")
+            .matcher(lrc);
+        int n = 0;
+        while (m.find() && n < 40) n++;
+        return n;
+    }
+
+    static String normName(String s) {
+        return s == null ? "" : s.toLowerCase(Locale.ROOT)
+            .replaceAll("[^a-z0-9\u4e00-\u9fff]", "");
+    }
+
     String fetchLrclib(String song, String artist, int durSec) {
-        for (int attempt = 0; attempt < 2; attempt++) {
+        // 多路查：歌名+歌手 → 只歌名 → q 全文；结果按歌名/歌手匹配度+时长挑
+        String[][] queries = new String[3][];
+        try {
+            String encSong = URLEncoder.encode(song, "UTF-8");
+            String encArtist = artist != null && !artist.isEmpty()
+                ? URLEncoder.encode(artist, "UTF-8") : null;
+            queries[0] = encArtist != null
+                ? new String[]{"track_name=" + encSong + "&artist_name=" + encArtist} : null;
+            queries[1] = new String[]{"track_name=" + encSong};
+            queries[2] = new String[]{"q=" + URLEncoder.encode(
+                song + (encArtist != null ? " " + artist : ""), "UTF-8")};
+        } catch (Exception e) { return null; }
+        String wantSong = normName(song), wantArtist = normName(artist);
+        String bestPlain = null;
+        for (String[] qq : queries) {
+            if (qq == null) continue;
             try {
-                String q = "track_name=" + URLEncoder.encode(song, "UTF-8");
-                if (attempt == 0 && artist != null && !artist.isEmpty())
-                    q += "&artist_name=" + URLEncoder.encode(artist, "UTF-8");
-                String body = httpGet("https://lrclib.net/api/search?" + q);
+                String body = httpGet("https://lrclib.net/api/search?" + qq[0]);
                 if (body == null) continue;
                 org.json.JSONArray arr = new org.json.JSONArray(body);
-                String best = null, bestPlain = null;
-                long bestDiff = Long.MAX_VALUE;
+                String best = null;
+                long bestScore = Long.MAX_VALUE;
                 for (int i = 0; i < arr.length(); i++) {
                     org.json.JSONObject o = arr.optJSONObject(i);
                     if (o == null || o.optBoolean("instrumental")) continue;
+                    String track = normName(o.optString("trackName", ""));
+                    String art = normName(o.optString("artistName", ""));
+                    // 歌名必须对得上（相等或互相包含），防只搜歌名时串歌
+                    if (!track.equals(wantSong)
+                            && !track.contains(wantSong) && !wantSong.contains(track)) continue;
                     String synced = o.optString("syncedLyrics", "");
                     String plain = o.optString("plainLyrics", "");
-                    if (bestPlain == null && !plain.isEmpty()) bestPlain = plain;
+                    if (bestPlain == null && !plain.isEmpty()
+                            && (wantArtist.isEmpty() || art.contains(wantArtist)
+                                || wantArtist.contains(art))) bestPlain = plain;
                     if (synced.isEmpty()) continue;
-                    long diff = durSec > 0
+                    // 时长越接近越准（防时间差）；同等时长下优先行数全、
+                    // 带 oh/ow/ooh 等伴唱语气词的完整版本
+                    long durDiff = durSec > 0
                         ? Math.abs(Math.round(o.optDouble("duration", 0)) - durSec) : i;
-                    if (diff < bestDiff) { bestDiff = diff; best = synced; }
+                    long score = durDiff * 20;
+                    if (!wantArtist.isEmpty() && !art.contains(wantArtist)
+                            && !wantArtist.contains(art)) score += 100000;
+                    if (!track.equals(wantSong)) score += 10000;
+                    score -= Math.min(lyricLineCount(synced), 90);
+                    score -= interjectionCount(synced) * 3;
+                    if (score < bestScore) { bestScore = score; best = synced; }
                 }
                 if (best != null) return best;
-                if (attempt == 1 && bestPlain != null) return bestPlain;
             } catch (Exception ignored) {}
         }
-        return null;
+        return bestPlain;
     }
 
     void recognizeLyrics() {
@@ -631,10 +787,35 @@ public class PlayerActivity extends Activity {
         recognizing = true;
         lyricsBtn.setEnabled(false);
         lyricsBtn.setText("识别中…");
-        lyricsStatus.setText("上传到大阪模型识别中，整首要几分钟，播着等就行");
+        lyricsStatus.setText("先再查一次同步歌词，查不到再上传大阪模型识别");
+        String[] rparts = splitTitle(t.title);
+        final String rsong = cleanSongName(rparts[0]);
+        final String rartist = cleanArtistName(
+            t.artist != null && !t.artist.isEmpty() ? t.artist
+            : rparts[1] != null ? rparts[1]
+            : metaArtist != null ? metaArtist : "");
+        final int rdur = svc != null ? svc.getDuration() / 1000 : 0;
         new Thread(() -> {
             String lrc = null, err = null;
             try {
+                if (!rsong.isEmpty()) lrc = fetchLrclib(rsong, rartist, rdur);
+                if (lrc != null) {
+                    saveLyricsCache(lyricsCacheFile(key), lrc);
+                    final String fl2 = lrc;
+                    runOnUiThread(() -> {
+                        recognizing = false;
+                        lyricsBtn.setEnabled(true);
+                        lyricsBtn.setText("识别歌词");
+                        if (gen != lyricsGen) return;
+                        lyricsLoaded = true;
+                        showLyrics(fl2, "同步歌词 · LRCLIB");
+                    });
+                    return;
+                }
+                runOnUiThread(() -> {
+                    if (gen == lyricsGen && recognizing)
+                        lyricsStatus.setText("同步歌词没查到，上传到大阪模型识别中，整首要几分钟，播着等就行");
+                });
                 byte[] data = "file".equals(t.uri.getScheme())
                     ? readAll(new FileInputStream(new File(t.uri.getPath())))
                     : readAll(getContentResolver().openInputStream(t.uri));
@@ -681,10 +862,13 @@ public class PlayerActivity extends Activity {
             runOnUiThread(() -> {
                 recognizing = false;
                 lyricsBtn.setEnabled(true);
-                lyricsBtn.setText("识别歌词");
+                lyricsBtn.setText(fl != null ? "识别歌词" : "再识别一次");
                 if (gen != lyricsGen) return;
-                if (fl != null) showLyrics(fl, "模型识别 · 大阪 Whisper");
-                else lyricsStatus.setText(fe != null ? fe : "识别失败");
+                if (fl != null) { lyricsLoaded = true; showLyrics(fl, "模型识别 · 大阪 Whisper"); }
+                else {
+                    lyricsFailAt = 0; // 失败不挡重试，马上能再点/自动重查
+                    lyricsStatus.setText((fe != null ? fe : "识别失败") + "，可以再点一次");
+                }
             });
         }).start();
     }
@@ -713,6 +897,14 @@ public class PlayerActivity extends Activity {
                 text = m.group(3).trim();
                 if (text.isEmpty()) continue;
             } else if (line.startsWith("[") && line.contains(":")) {
+                // [offset:+500] 是 LRC 自带时间校准，读出来用
+                java.util.regex.Matcher om = java.util.regex.Pattern
+                    .compile("(?i)\\[offset:\\s*([+-]?\\d+)\\]").matcher(line);
+                if (om.find()) {
+                    try { lyricTagOffsetMs = Long.parseLong(om.group(1)); }
+                    catch (Exception ignored) {}
+                    updateOffsetLabel();
+                }
                 continue; // [ti:] [ar:] 等元信息
             }
             TextView tvLine = tv(text, 15, MUTED, false);
@@ -752,8 +944,10 @@ public class PlayerActivity extends Activity {
     }
 
     void updateSpin() {
+        boolean playing = svc != null && svc.playing;
+        if (disc != null) disc.setPlaying(playing);
         if (spin == null) return;
-        if (svc != null && svc.playing) {
+        if (playing) {
             if (!spin.isStarted()) spin.start();
             else if (spin.isPaused()) spin.resume();
         } else if (spin.isStarted() && !spin.isPaused()) {
@@ -867,7 +1061,7 @@ public class PlayerActivity extends Activity {
         seek.setProgress(dur > 0 ? pos * 1000 / dur : 0);
         posTv.setText(fmtTime(pos));
         durTv.setText(fmtTime(dur));
-        updateLyricHighlight(pos);
+        updateLyricHighlight((int) (pos + lyricOffsetMs + lyricTagOffsetMs));
     }
 
     static String fmtTime(int ms) {
@@ -896,65 +1090,190 @@ public class PlayerActivity extends Activity {
         super.onDestroy();
     }
 
-    // 圆形封面：封面直接铺满显示，只留中心圆+点，没有封面就夜城渐变 + ♪
+    // 唱片机：黑色大唱片盘，封面在盘心圆形显示并随盘旋转；
+    // 唱臂播放时自动搭到盘面上，暂停时移开（夜城琥珀配色）
     class DiscView extends View {
         Bitmap cover;
+        float discAngle = 0f;      // 盘面+封面旋转角（ObjectAnimator 驱动）
+        float armT = 0f;           // 0=唱针移开，1=搭在盘面上
+        boolean playing = false;
+        ValueAnimator armAnim;
         final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
 
         DiscView(Context c) { super(c); }
 
         void setCover(Bitmap b) { cover = b; invalidate(); }
 
+        public float getDiscAngle() { return discAngle; }
+        public void setDiscAngle(float a) { discAngle = a; invalidate(); }
+
+        void setPlaying(boolean v) {
+            if (playing == v) return;
+            playing = v;
+            if (armAnim != null) armAnim.cancel();
+            armAnim = ValueAnimator.ofFloat(armT, v ? 1f : 0f);
+            armAnim.setDuration(700);
+            armAnim.setInterpolator(new DecelerateInterpolator());
+            armAnim.addUpdateListener(a -> { armT = (float) a.getAnimatedValue(); invalidate(); });
+            armAnim.start();
+        }
+
         @Override protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
-            float cx = getWidth() / 2f, cy = getHeight() / 2f;
-            float r = Math.min(cx, cy) - dp(8);
-            // 柔光
+            float w = getWidth(), h = getHeight();
+            float cx = w / 2f;
+            float r = Math.min(w / 2f - dp(14), h * 0.415f);
+            float cy = h - r - dp(10);
+            float labelR = r * 0.62f;
+
+            // 盘下柔光 + 阴影
             p.setStyle(Paint.Style.FILL);
-            p.setColor(Color.argb(26, 240, 180, 41));
-            canvas.drawCircle(cx, cy, r + dp(6), p);
-            // 盘面（裁圆）
-            Path clip = new Path();
-            clip.addCircle(cx, cy, r, Path.Direction.CW);
+            p.setColor(Color.argb(22, 240, 180, 41));
+            canvas.drawCircle(cx, cy, r + dp(9), p);
+            p.setColor(Color.argb(90, 0, 0, 0));
+            canvas.drawOval(new RectF(cx - r * 0.92f, cy + r * 0.86f,
+                cx + r * 0.92f, cy + r * 1.04f), p);
+
+            // 黑胶盘面
+            p.setShader(new android.graphics.RadialGradient(cx - r * 0.35f, cy - r * 0.4f,
+                r * 1.5f,
+                new int[]{Color.parseColor("#2b2b2e"), Color.parseColor("#111113"),
+                    Color.parseColor("#050506")},
+                new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
+            canvas.drawCircle(cx, cy, r, p);
+            p.setShader(null);
+            // 盘面纹路（细同心圆，低透明度）
+            p.setStyle(Paint.Style.STROKE);
+            for (float f = 0.68f; f <= 0.965f; f += 0.032f) {
+                p.setStrokeWidth(dp(1));
+                p.setColor(Color.argb(f > 0.9f ? 34 : 20, 245, 239, 224));
+                canvas.drawCircle(cx, cy, r * f, p);
+            }
+            // 盘面反光弧
+            p.setStrokeWidth(dp(10));
+            p.setColor(Color.argb(16, 245, 239, 224));
+            canvas.drawArc(new RectF(cx - r * 0.86f, cy - r * 0.86f,
+                cx + r * 0.86f, cy + r * 0.86f), 118f, 52f, false, p);
+            canvas.drawArc(new RectF(cx - r * 0.78f, cy - r * 0.78f,
+                cx + r * 0.78f, cy + r * 0.78f), -52f, 40f, false, p);
+            // 外圈描边
+            p.setStrokeWidth(dp(1.5f));
+            p.setColor(Color.parseColor("#3a3423"));
+            canvas.drawCircle(cx, cy, r - dp(1), p);
+
+            // 盘心封面（随盘旋转）
             canvas.save();
+            canvas.rotate(discAngle, cx, cy);
+            Path clip = new Path();
+            clip.addCircle(cx, cy, labelR, Path.Direction.CW);
             canvas.clipPath(clip);
             if (cover != null && !cover.isRecycled()) {
                 int side = Math.min(cover.getWidth(), cover.getHeight());
                 int sx = (cover.getWidth() - side) / 2;
                 int sy = (cover.getHeight() - side) / 2;
                 Rect src = new Rect(sx, sy, sx + side, sy + side);
-                RectF dst = new RectF(cx - r, cy - r, cx + r, cy + r);
+                RectF dst = new RectF(cx - labelR, cy - labelR, cx + labelR, cy + labelR);
+                p.setStyle(Paint.Style.FILL);
+                p.setFilterBitmap(true);
+                p.setDither(true);
                 canvas.drawBitmap(cover, src, dst, p);
             } else {
-                p.setShader(new LinearGradient(cx - r, cy - r, cx + r, cy + r,
+                p.setStyle(Paint.Style.FILL);
+                p.setShader(new LinearGradient(cx - labelR, cy - labelR,
+                    cx + labelR, cy + labelR,
                     new int[]{Color.parseColor("#3a2f14"), Color.parseColor("#1c1a12"),
                         Color.parseColor("#0f0e08")},
                     null, Shader.TileMode.CLAMP));
-                canvas.drawCircle(cx, cy, r, p);
+                canvas.drawCircle(cx, cy, labelR, p);
                 p.setShader(null);
                 p.setColor(AMBER);
                 p.setTextAlign(Paint.Align.CENTER);
                 p.setTypeface(Typeface.DEFAULT_BOLD);
-                p.setTextSize(r * 0.72f);
+                p.setTextSize(labelR * 0.72f);
                 Paint.FontMetrics fm = p.getFontMetrics();
                 canvas.drawText("♪", cx, cy - (fm.ascent + fm.descent) / 2f, p);
             }
             canvas.restore();
-            // 琥珀外环
+            // 封面琥珀圈 + 中心孔
             p.setStyle(Paint.Style.STROKE);
             p.setStrokeWidth(dp(2));
             p.setColor(AMBER);
-            canvas.drawCircle(cx, cy, r - dp(1), p);
-            // 中心圆 + 点（用户要求保留，其余圆线全去掉）
+            canvas.drawCircle(cx, cy, labelR - dp(1), p);
             p.setStyle(Paint.Style.FILL);
             p.setColor(BG);
-            canvas.drawCircle(cx, cy, r * 0.15f, p);
+            canvas.drawCircle(cx, cy, r * 0.055f, p);
             p.setStyle(Paint.Style.STROKE);
             p.setStrokeWidth(dp(1.5f));
             p.setColor(AMBER);
-            canvas.drawCircle(cx, cy, r * 0.15f, p);
+            canvas.drawCircle(cx, cy, r * 0.055f, p);
             p.setStyle(Paint.Style.FILL);
-            canvas.drawCircle(cx, cy, r * 0.045f, p);
+            canvas.drawCircle(cx, cy, r * 0.018f, p);
+
+            drawTonearm(canvas, cx, cy, r);
+        }
+
+        // 唱臂：支点在盘上方，针头播放时落在盘面右上，暂停时抬起移开
+        void drawTonearm(Canvas canvas, float cx, float cy, float r) {
+            float px = cx + r * 0.30f, py = cy - r - dp(26);
+            // 针头落点（盘面）与移开点（盘外右上），按 armT 插值并带一点抬起弧线
+            float onX = cx + r * 0.74f, onY = cy - r * 0.52f;
+            float offX = cx + r * 1.04f, offY = cy - r * 0.94f;
+            float t = armT;
+            float nx = offX + (onX - offX) * t;
+            float ny = offY + (onY - offY) * t - (float) Math.sin(t * Math.PI) * dp(10);
+            // 肘部：支点到针头中点向外弯一点，像网易云的弯臂
+            float ex = (px + nx) / 2f + dp(16), ey = (py + ny) / 2f - dp(6);
+
+            Path arm = new Path();
+            arm.moveTo(px, py);
+            arm.quadTo(ex, ey, nx, ny);
+            // 臂影 + 臂身
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeCap(Paint.Cap.ROUND);
+            p.setStrokeWidth(dp(6));
+            p.setColor(Color.argb(110, 0, 0, 0));
+            canvas.save();
+            canvas.translate(dp(2), dp(3));
+            canvas.drawPath(arm, p);
+            canvas.restore();
+            p.setStrokeWidth(dp(5));
+            p.setColor(INK);
+            canvas.drawPath(arm, p);
+            p.setStrokeWidth(dp(1.5f));
+            p.setColor(Color.argb(120, 240, 180, 41));
+            canvas.drawPath(arm, p);
+
+            // 针头（唱头）：沿臂末端方向的小长条 + 琥珀针尖
+            float ang = (float) Math.toDegrees(Math.atan2(ny - ey, nx - ex));
+            canvas.save();
+            canvas.translate(nx, ny);
+            canvas.rotate(ang);
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(Color.parseColor("#242114"));
+            RectF head = new RectF(-dp(4), -dp(6), dp(20), dp(6));
+            canvas.drawRoundRect(head, dp(4), dp(4), p);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(dp(1.2f));
+            p.setColor(AMBER);
+            canvas.drawRoundRect(head, dp(4), dp(4), p);
+            p.setStyle(Paint.Style.FILL);
+            canvas.drawCircle(dp(16), 0, dp(2.6f), p);
+            canvas.restore();
+
+            // 支点底座
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(CARD2);
+            canvas.drawCircle(px, py, dp(15), p);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(dp(1.5f));
+            p.setColor(AMBER_DIM);
+            canvas.drawCircle(px, py, dp(15), p);
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(INK);
+            canvas.drawCircle(px, py, dp(6), p);
+            p.setColor(AMBER);
+            canvas.drawCircle(px, py, dp(2.6f), p);
+            p.setStrokeCap(Paint.Cap.BUTT);
         }
     }
 
