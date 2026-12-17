@@ -43,6 +43,17 @@ import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -69,6 +80,16 @@ public class PlayerActivity extends Activity {
     SeekBar seek;
     LinearLayout listBox;
     boolean seeking = false;
+    LinearLayout lyricsBox;
+    ScrollView lyricsScroll;
+    TextView lyricsStatus;
+    Button lyricsBtn;
+    final List<Long> lyricTimes = new ArrayList<>();
+    final List<TextView> lyricViews = new ArrayList<>();
+    int lyricIndex = -1;
+    String lyricsUri = null;
+    int lyricsGen = 0;
+    boolean recognizing = false;
     String coverUri = null;
     String metaArtist = null;
     int coverGen = 0;
@@ -146,7 +167,7 @@ public class PlayerActivity extends Activity {
         head.addView(addBtn, new LinearLayout.LayoutParams(-2, dp(38)));
         root.addView(head);
 
-        // 唱片
+        // 封面
         disc = new DiscView(this);
         LinearLayout.LayoutParams discLp = new LinearLayout.LayoutParams(dp(252), dp(252));
         discLp.gravity = Gravity.CENTER_HORIZONTAL;
@@ -234,6 +255,34 @@ public class PlayerActivity extends Activity {
         LinearLayout.LayoutParams loopLp = new LinearLayout.LayoutParams(-2, dp(40));
         loopRow.addView(loopBtn, loopLp);
         root.addView(loopRow, mt(16));
+
+
+        // 歌词：先查同步歌词（LRCLIB），查不到可模型识别（大阪 Whisper）
+        LinearLayout lyricsHead = new LinearLayout(this);
+        lyricsHead.setOrientation(LinearLayout.HORIZONTAL);
+        lyricsHead.setGravity(Gravity.CENTER_VERTICAL);
+        lyricsHead.addView(tv("歌词", 16, INK, true),
+            new LinearLayout.LayoutParams(0, -2, 1f));
+        lyricsBtn = pillBtn("识别歌词", AMBER);
+        lyricsBtn.setOnClickListener(v -> recognizeLyrics());
+        lyricsHead.addView(lyricsBtn, new LinearLayout.LayoutParams(-2, dp(36)));
+        root.addView(lyricsHead, mt(26));
+        lyricsStatus = tv("", 12, MUTED, false);
+        root.addView(lyricsStatus, mt(6));
+        lyricsScroll = new ScrollView(this);
+        lyricsScroll.setVerticalScrollBarEnabled(false);
+        lyricsScroll.setBackground(bg(CARD, 18, LINE, 1));
+        lyricsScroll.setOnTouchListener((v, e) -> {
+            v.getParent().requestDisallowInterceptTouchEvent(true);
+            return false;
+        });
+        lyricsBox = new LinearLayout(this);
+        lyricsBox.setOrientation(LinearLayout.VERTICAL);
+        lyricsBox.setPadding(dp(18), dp(16), dp(18), dp(16));
+        lyricsScroll.addView(lyricsBox, new ViewGroup.LayoutParams(-1, -2));
+        LinearLayout.LayoutParams lyricsLp = new LinearLayout.LayoutParams(-1, dp(230));
+        lyricsLp.topMargin = dp(10);
+        root.addView(lyricsScroll, lyricsLp);
 
         // 播放列表
         LinearLayout listHead = new LinearLayout(this);
@@ -456,6 +505,252 @@ public class PlayerActivity extends Activity {
         }).start();
     }
 
+
+    // ---------- 歌词：LRCLIB 同步歌词优先，模型识别兜底，结果本地缓存 ----------
+    File lyricsCacheFile(String uri) {
+        try {
+            byte[] h = MessageDigest.getInstance("SHA-1")
+                .digest(uri.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : h) sb.append(String.format(Locale.ROOT, "%02x", b));
+            File dir = new File(getFilesDir(), "lyrics");
+            dir.mkdirs();
+            return new File(dir, sb + ".lrc");
+        } catch (Exception e) { return null; }
+    }
+
+    static String cleanSongName(String name) {
+        String s = name == null ? "" : name;
+        s = s.replaceAll("(?i)\\s*--\\s*(vocals|accompaniment|instrumental|drum beat|bass).*", "");
+        s = s.replaceAll("(?i)\\s*\\((acapella|instrumental|纯人声|纯伴奏|伴奏|人声)[^)]*\\)", "");
+        return s.trim();
+    }
+
+    void ensureLyrics(PlaybackService.Track t) {
+        if (t == null) {
+            if (lyricsUri != null) {
+                lyricsUri = null; lyricsGen++;
+                showLyrics(null, "选一首歌，这里显示歌词");
+            }
+            return;
+        }
+        String key = t.uri.toString();
+        if (key.equals(lyricsUri)) return;
+        lyricsUri = key;
+        final int gen = ++lyricsGen;
+        recognizing = false;
+        lyricsBtn.setEnabled(true);
+        lyricsBtn.setText("识别歌词");
+        showLyrics(null, "正在查同步歌词…");
+        String[] parts = splitTitle(t.title);
+        final String song = cleanSongName(parts[0]);
+        final String artist = t.artist != null && !t.artist.isEmpty() ? t.artist
+            : parts[1] != null ? parts[1] : "";
+        final int durSec = svc != null ? svc.getDuration() / 1000 : 0;
+        new Thread(() -> {
+            String lrc = null, source = null;
+            File cache = lyricsCacheFile(key);
+            if (cache != null && cache.isFile() && cache.length() > 0) {
+                try { lrc = new String(readAll(new FileInputStream(cache)), StandardCharsets.UTF_8);
+                      source = "本地缓存"; } catch (Exception ignored) {}
+            }
+            if (lrc == null && !song.isEmpty()) {
+                lrc = fetchLrclib(song, artist, durSec);
+                if (lrc != null) { source = "同步歌词 · LRCLIB"; saveLyricsCache(cache, lrc); }
+            }
+            final String fl = lrc, fs = source;
+            runOnUiThread(() -> {
+                if (gen != lyricsGen) return;
+                if (fl != null) showLyrics(fl, fs);
+                else showLyrics(null, "没查到同步歌词，点「识别歌词」用模型听一遍生成");
+            });
+        }).start();
+    }
+
+    void saveLyricsCache(File cache, String lrc) {
+        if (cache == null) return;
+        try (FileOutputStream o = new FileOutputStream(cache)) {
+            o.write(lrc.getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {}
+    }
+
+    static byte[] readAll(InputStream in) throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[65536]; int n;
+        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        in.close();
+        return out.toByteArray();
+    }
+
+    String httpGet(String url) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(15000); c.setReadTimeout(30000);
+            c.setRequestProperty("User-Agent", "YousjNCM/1.4.4 (yousj.cc)");
+            if (c.getResponseCode() != 200) return null;
+            return new String(readAll(c.getInputStream()), StandardCharsets.UTF_8);
+        } catch (Exception e) { return null; }
+        finally { if (c != null) c.disconnect(); }
+    }
+
+    String fetchLrclib(String song, String artist, int durSec) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                String q = "track_name=" + URLEncoder.encode(song, "UTF-8");
+                if (attempt == 0 && artist != null && !artist.isEmpty())
+                    q += "&artist_name=" + URLEncoder.encode(artist, "UTF-8");
+                String body = httpGet("https://lrclib.net/api/search?" + q);
+                if (body == null) continue;
+                org.json.JSONArray arr = new org.json.JSONArray(body);
+                String best = null, bestPlain = null;
+                long bestDiff = Long.MAX_VALUE;
+                for (int i = 0; i < arr.length(); i++) {
+                    org.json.JSONObject o = arr.optJSONObject(i);
+                    if (o == null || o.optBoolean("instrumental")) continue;
+                    String synced = o.optString("syncedLyrics", "");
+                    String plain = o.optString("plainLyrics", "");
+                    if (bestPlain == null && !plain.isEmpty()) bestPlain = plain;
+                    if (synced.isEmpty()) continue;
+                    long diff = durSec > 0
+                        ? Math.abs(Math.round(o.optDouble("duration", 0)) - durSec) : i;
+                    if (diff < bestDiff) { bestDiff = diff; best = synced; }
+                }
+                if (best != null) return best;
+                if (attempt == 1 && bestPlain != null) return bestPlain;
+            } catch (Exception ignored) {}
+        }
+        return null;
+    }
+
+    void recognizeLyrics() {
+        if (svc == null || svc.current() == null || recognizing) return;
+        PlaybackService.Track t = svc.current();
+        final String key = t.uri.toString();
+        final int gen = lyricsGen;
+        recognizing = true;
+        lyricsBtn.setEnabled(false);
+        lyricsBtn.setText("识别中…");
+        lyricsStatus.setText("上传到大阪模型识别中，整首要几分钟，播着等就行");
+        new Thread(() -> {
+            String lrc = null, err = null;
+            try {
+                byte[] data = "file".equals(t.uri.getScheme())
+                    ? readAll(new FileInputStream(new File(t.uri.getPath())))
+                    : readAll(getContentResolver().openInputStream(t.uri));
+                if (data.length > 80 * 1024 * 1024) throw new Exception("文件超过 80MB");
+                String boundary = "----yousj" + System.nanoTime();
+                HttpURLConnection c = (HttpURLConnection) new URL(
+                    MainActivity.API_BASE + "/lyrics").openConnection();
+                c.setDoOutput(true);
+                c.setConnectTimeout(20000); c.setReadTimeout(300000);
+                c.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
+                try (OutputStream os = c.getOutputStream()) {
+                    os.write(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\""
+                        + t.title.replace("\"", "") + "\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+                        .getBytes(StandardCharsets.UTF_8));
+                    os.write(data);
+                    os.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+                }
+                String resp = new String(readAll(c.getInputStream()), StandardCharsets.UTF_8);
+                String jid = new org.json.JSONObject(resp).optString("id", "");
+                if (jid.isEmpty()) throw new Exception("服务器没接任务");
+                for (int i = 0; i < 360; i++) {
+                    Thread.sleep(5000);
+                    String st = httpGet(MainActivity.API_BASE + "/job/" + jid);
+                    if (st == null) continue;
+                    org.json.JSONObject job = new org.json.JSONObject(st);
+                    String status = job.optString("status", "");
+                    final String msg = job.optString("message", "");
+                    runOnUiThread(() -> {
+                        if (gen == lyricsGen && recognizing)
+                            lyricsStatus.setText("模型识别中 · " + msg);
+                    });
+                    if ("done".equals(status)) {
+                        lrc = httpGet(MainActivity.API_BASE + "/download/" + jid + "/lyrics.lrc");
+                        break;
+                    }
+                    if ("error".equals(status)) { err = msg; break; }
+                }
+                if (lrc == null && err == null) err = "识别超时，再点一次试试";
+            } catch (Exception e) {
+                err = e.getMessage() != null ? e.getMessage() : "识别失败";
+            }
+            final String fl = lrc, fe = err;
+            if (fl != null) saveLyricsCache(lyricsCacheFile(key), fl);
+            runOnUiThread(() -> {
+                recognizing = false;
+                lyricsBtn.setEnabled(true);
+                lyricsBtn.setText("识别歌词");
+                if (gen != lyricsGen) return;
+                if (fl != null) showLyrics(fl, "模型识别 · 大阪 Whisper");
+                else lyricsStatus.setText(fe != null ? fe : "识别失败");
+            });
+        }).start();
+    }
+
+    void showLyrics(String lrc, String status) {
+        lyricsStatus.setText(status != null ? status : "");
+        lyricsBox.removeAllViews();
+        lyricTimes.clear(); lyricViews.clear(); lyricIndex = -1;
+        if (lrc == null || lrc.trim().isEmpty()) {
+            TextView empty = tv("暂无歌词", 14, MUTED, false);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(0, dp(30), 0, dp(30));
+            lyricsBox.addView(empty);
+            return;
+        }
+        java.util.regex.Pattern pat = java.util.regex.Pattern
+            .compile("\\[(\\d+):(\\d+(?:\\.\\d+)?)\\](.*)");
+        for (String raw : lrc.split("\\r?\\n")) {
+            String line = raw.trim();
+            if (line.isEmpty()) continue;
+            long time = -1; String text = line;
+            java.util.regex.Matcher m = pat.matcher(line);
+            if (m.matches()) {
+                time = Long.parseLong(m.group(1)) * 60000
+                    + Math.round(Double.parseDouble(m.group(2)) * 1000);
+                text = m.group(3).trim();
+                if (text.isEmpty()) continue;
+            } else if (line.startsWith("[") && line.contains(":")) {
+                continue; // [ti:] [ar:] 等元信息
+            }
+            TextView tvLine = tv(text, 15, MUTED, false);
+            tvLine.setGravity(Gravity.CENTER);
+            tvLine.setPadding(0, dp(5), 0, dp(5));
+            lyricsBox.addView(tvLine);
+            lyricTimes.add(time);
+            lyricViews.add(tvLine);
+        }
+        if (lyricViews.isEmpty()) showLyrics(null, status);
+    }
+
+    void updateLyricHighlight(int posMs) {
+        if (lyricTimes.isEmpty()) return;
+        int idx = -1;
+        for (int i = 0; i < lyricTimes.size(); i++) {
+            long t = lyricTimes.get(i);
+            if (t >= 0 && t <= posMs) idx = i;
+            else if (t > posMs) break;
+        }
+        if (idx == lyricIndex) return;
+        if (lyricIndex >= 0 && lyricIndex < lyricViews.size()) {
+            TextView old = lyricViews.get(lyricIndex);
+            old.setTextColor(MUTED); old.setTextSize(15);
+            old.setTypeface(Typeface.DEFAULT);
+        }
+        lyricIndex = idx;
+        if (idx >= 0) {
+            TextView cur = lyricViews.get(idx);
+            cur.setTextColor(AMBER); cur.setTextSize(17);
+            cur.setTypeface(Typeface.DEFAULT_BOLD);
+            lyricsScroll.post(() -> {
+                int y = cur.getTop() - lyricsScroll.getHeight() / 2 + cur.getHeight() / 2;
+                lyricsScroll.smoothScrollTo(0, Math.max(0, y));
+            });
+        }
+    }
+
     void updateSpin() {
         if (spin == null) return;
         if (svc != null && svc.playing) {
@@ -470,6 +765,7 @@ public class PlayerActivity extends Activity {
         if (svc == null) return;
         PlaybackService.Track t = svc.current();
         ensureCover(t);
+        ensureLyrics(t);
         updateTitleTexts();
         // 正在播就不显示错误（双保险，根因已在 Service 代次校验修掉）
         if (svc.error != null && !svc.playing) {
@@ -571,6 +867,7 @@ public class PlayerActivity extends Activity {
         seek.setProgress(dur > 0 ? pos * 1000 / dur : 0);
         posTv.setText(fmtTime(pos));
         durTv.setText(fmtTime(dur));
+        updateLyricHighlight(pos);
     }
 
     static String fmtTime(int ms) {
@@ -599,7 +896,7 @@ public class PlayerActivity extends Activity {
         super.onDestroy();
     }
 
-    // 圆形唱片：有封面裁圆铺满，没有就夜城渐变 + 唱片纹 + ♪
+    // 圆形封面：封面直接铺满显示，只留中心圆+点，没有封面就夜城渐变 + ♪
     class DiscView extends View {
         Bitmap cover;
         final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -628,9 +925,6 @@ public class PlayerActivity extends Activity {
                 Rect src = new Rect(sx, sy, sx + side, sy + side);
                 RectF dst = new RectF(cx - r, cy - r, cx + r, cy + r);
                 canvas.drawBitmap(cover, src, dst, p);
-                // 压暗一点，唱片感
-                p.setColor(Color.argb(36, 10, 9, 4));
-                canvas.drawCircle(cx, cy, r, p);
             } else {
                 p.setShader(new LinearGradient(cx - r, cy - r, cx + r, cy + r,
                     new int[]{Color.parseColor("#3a2f14"), Color.parseColor("#1c1a12"),
@@ -645,23 +939,13 @@ public class PlayerActivity extends Activity {
                 Paint.FontMetrics fm = p.getFontMetrics();
                 canvas.drawText("♪", cx, cy - (fm.ascent + fm.descent) / 2f, p);
             }
-            // 唱片纹
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(dp(1));
-            for (float f = 0.86f; f > 0.34f; f -= 0.13f) {
-                p.setColor(Color.argb(cover != null ? 34 : 52, 245, 239, 224));
-                canvas.drawCircle(cx, cy, r * f, p);
-            }
             canvas.restore();
             // 琥珀外环
             p.setStyle(Paint.Style.STROKE);
             p.setStrokeWidth(dp(2));
             p.setColor(AMBER);
             canvas.drawCircle(cx, cy, r - dp(1), p);
-            p.setStrokeWidth(dp(1));
-            p.setColor(Color.argb(90, 240, 180, 41));
-            canvas.drawCircle(cx, cy, r * 0.30f, p);
-            // 中心孔
+            // 中心圆 + 点（用户要求保留，其余圆线全去掉）
             p.setStyle(Paint.Style.FILL);
             p.setColor(BG);
             canvas.drawCircle(cx, cy, r * 0.15f, p);
