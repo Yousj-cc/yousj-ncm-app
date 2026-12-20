@@ -1,0 +1,14 @@
+[package]
+name = "av3a-tns-sns"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room inverse TNS + SNS (LSF/LPC spectral shaping) for av3a, from T/AI 109.3-2023 sections 7.10/7.11; original implementation"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# Intentionally zero external dependencies: builds offline, no third-party code.
+
+# Detach from any parent workspace: this module builds standalone.
+
+[profile.release]
+opt-level = 3
