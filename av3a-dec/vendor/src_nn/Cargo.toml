@@ -1,0 +1,13 @@
+[package]
+name = "av3a-nn"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room NN inverse transform (transposed CNN + IGDN) for T/AI 109.3 (AV3A), original implementation"
+license = "MIT OR Apache-2.0"
+
+# Detached from the parent workspace, like the other src_* crates.
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
