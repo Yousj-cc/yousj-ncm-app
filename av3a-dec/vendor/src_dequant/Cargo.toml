@@ -1,0 +1,12 @@
+[package]
+name = "av3a-dequant"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room inverse quantization and spectrum ungrouping for T/AI 109.3 (AV3A), original implementation"
+license = "MIT OR Apache-2.0"
+
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
