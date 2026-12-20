@@ -1,0 +1,15 @@
+[package]
+name = "av3a-imdct"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room IMDCT + window + overlap-add for av3a (T/AI 109.3 frame/window parameters), original implementation"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# Intentionally zero external dependencies: hand-written radix-2 FFT below,
+# so the module builds offline and carries no third-party code.
+
+# Detach from any parent workspace: this module builds standalone.
+
+[profile.release]
+opt-level = 3
