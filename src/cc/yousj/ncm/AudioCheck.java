@@ -44,8 +44,10 @@ final class AudioCheck {
      *  手机系统解码器和 ffmpeg 都没有这个解码器，文件完好也播不了、转不了。
      *  2026-12-19 真文件实测：They Don't Care About Us 的 NCM 内芯就是 av3a，
      *  旧版按 ftyp 当 m4a 放行，转换成品播报错误码 1/-2147483648。 */
+    // v1.6.0 起三维声 av3a 内置本地解码（Av3aDecoder），不再是坏文件；
+    // 此文案只在解码真失败时兜底提示。
     static final String AV3A_MSG =
-        "这是网易云 Audio Vivid 三维声（av3a）版本，文件没坏，但手机和服务器都没有这个格式的解码器，播不了也转不了。解决办法：在网易云里把这首的下载音质改成普通无损/极高（不要三维声/沉浸声）重新下载，或点「去在线版找这首」直接听在线版";
+        "这是网易云 Audio Vivid 三维声（av3a）版本，本地解码失败了。解决办法：在网易云里把这首的下载音质改成普通无损/极高（不要三维声/沉浸声）重新下载，或点「去在线版找这首」直接听在线版";
 
     static boolean isAv3aMsg(String s) {
         return s != null && s.contains("Audio Vivid");
@@ -88,7 +90,10 @@ final class AudioCheck {
         if (totalSize <= 0) return Result.bad("文件是空的（0 字节）");
         if (totalSize < 4096) return Result.bad("文件太小（只有 " + totalSize + " 字节），不像一首完整的歌");
         String fmt = sniff(head);
-        if ("av3a".equals(fmt)) return Result.bad(AV3A_MSG);
+        if ("av3a".equals(fmt)) { Result r = Result.good("av3a"); r.size = totalSize; return r; }
+        if (EncryptedAudio.isEncrypted(nameHint)) {
+            Result r = Result.good(EncryptedAudio.extOf(nameHint)); r.size = totalSize; return r;
+        }
         if (fmt.isEmpty())
             return Result.bad("文件头不是音频格式（可能已损坏或下错了文件）");
         Result r = Result.good(fmt);
@@ -506,6 +511,8 @@ final class AudioCheck {
             return r;
         }
         r.size = size;
+        // 三维声/各平台加密格式：系统解码器不认是正常的，本地有解码/解密，不判坏
+        if ("av3a".equals(r.format) || EncryptedAudio.isEncrypted(f.getName())) return r;
         if ("m4a".equals(r.format)) {
             String p = mp4Problem(f, requireFaststart);
             if (p != null) {
@@ -585,6 +592,7 @@ final class AudioCheck {
             return r;
         }
         r.size = size;
+        if ("av3a".equals(r.format) || EncryptedAudio.isEncrypted(name)) return r;
         MediaExtractor ex = new MediaExtractor();
         try {
             ex.setDataSource(ctx, uri, null);
