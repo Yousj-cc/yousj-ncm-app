@@ -1,0 +1,21 @@
+[package]
+name = "av3a-dec"
+version = "0.5.0"
+edition = "2021"
+description = "Yousj av3a (Audio Vivid) decoder v5: own Rust code, entropy logic re-implemented after reading FFmpeg PR #25207 as reference; weights transcribed from public standard T/AI 109.3-2023 appendix B"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]
+av3a-demux = { path = "vendor/src_demux" }
+av3a-dequant = { path = "vendor/src_dequant" }
+av3a-nn = { path = "vendor/src_nn" }
+av3a-tns-sns = { path = "vendor/src_tns_sns" }
+av3a-imdct = { path = "vendor/src_imdct" }
+av3a_mix = { path = "vendor/src_mix" }
+batch5_04_ms_mcild = { path = "vendor/batch5_04_ms_mcild" }
+
+[profile.release]
+opt-level = 3
+strip = true
