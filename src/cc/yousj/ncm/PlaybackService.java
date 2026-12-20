@@ -69,6 +69,13 @@ public class PlaybackService extends Service {
             String u = uri == null ? "" : Uri.decode(uri.toString()).toLowerCase(Locale.ROOT);
             return t.endsWith(".ncm") || u.endsWith(".ncm") || u.contains(".ncm?");
         }
+        // QQ/酷狗/酷我加密格式：本地解密到缓存后播（v1.6.0）
+        public boolean isEncrypted() {
+            if (isOnline()) return false;
+            String t = title == null ? "" : title;
+            String u = uri == null ? "" : Uri.decode(uri.toString());
+            return EncryptedAudio.isEncrypted(t) || EncryptedAudio.isEncrypted(u);
+        }
     }
     public interface Listener { void onChanged(); }
 
@@ -512,21 +519,22 @@ public class PlaybackService extends Service {
                     try { meta = MainActivity.Ncm.parseMeta(readHead(t.uri, 4 * 1024 * 1024)); }
                     catch (Exception ignored) {}
                 } else {
-                    // 流式解密到缓存：超清母带大文件不整读进内存
+                    // 本地解密到缓存：ncm（含三维声解码）/QQ/酷狗/酷我统一入口
                     File tmpDec = new File(dir, key + ".tmp");
-                    MainActivity.Ncm.Result r;
-                    try (InputStream in = "file".equals(t.uri.getScheme())
-                            ? new FileInputStream(new File(t.uri.getPath()))
-                            : getContentResolver().openInputStream(t.uri)) {
-                        if (in == null) throw new Exception("打不开文件");
-                        r = MainActivity.Ncm.decryptStreamToFile(in, tmpDec);
+                    MainActivity.Ncm.Meta[] metaOut = new MainActivity.Ncm.Meta[1];
+                    String fmt;
+                    try {
+                        String nm = t.title == null ? "" : t.title;
+                        if (!EncryptedAudio.isEncrypted(nm)
+                                && !nm.toLowerCase(Locale.ROOT).endsWith(".ncm"))
+                            nm = Uri.decode(t.uri.toString());
+                        fmt = EncryptedAudio.decryptAny(this, t.uri, nm, tmpDec, metaOut, null);
                     } catch (Exception e) {
                         tmpDec.delete();
-                        if (AudioCheck.isAv3aMsg(e.getMessage())) t.badReason = e.getMessage();
                         throw e;
                     }
-                    meta = r.meta;
-                    String fmt = r.format == null || r.format.isEmpty() ? "mp3" : r.format;
+                    meta = metaOut[0];
+                    if (fmt == null || fmt.isEmpty()) fmt = "mp3";
                     cached = new File(dir, key + "." + fmt);
                     if (!tmpDec.renameTo(cached)) {
                         try (InputStream is = new FileInputStream(tmpDec);
@@ -560,7 +568,7 @@ public class PlaybackService extends Service {
                     prepared = false;
                     reportError(t, t.badReason != null && AudioCheck.isAv3aMsg(t.badReason)
                         ? t.badReason
-                        : "这首 NCM 解密/播放失败，文件可能没了或已损坏，点这首可重试");
+                        : "这首解密/播放失败，文件可能没了或已损坏，点这首可重试");
                     t.invalid = true;
                 });
             }
@@ -597,8 +605,10 @@ public class PlaybackService extends Service {
     };
     void armLoadTimeout(Track t) {
         syncHandler.removeCallbacks(loadTimeout);
-        // 在线流经大阪代理现解析，给足 45 秒；本地/NCM 解密 20 秒足够
-        syncHandler.postDelayed(loadTimeout, t != null && t.isOnline() ? 90000 : 20000);
+        // 在线 90 秒；本地加密解密/三维声解码整首约 1 分钟，给 240 秒；普通本地 20 秒
+        long ms = t != null && t.isOnline() ? 90000
+            : t != null && (t.isNcm() || t.isEncrypted()) ? 240000 : 20000;
+        syncHandler.postDelayed(loadTimeout, ms);
     }
     void disarmLoadTimeout() { syncHandler.removeCallbacks(loadTimeout); }
 
@@ -650,7 +660,7 @@ public class PlaybackService extends Service {
         if (t.isOnline()) {
             // 流地址现拼，不用存下来的任何直链
             startPlayer(t, Uri.parse(t.streamUrl(onlineRetry)), gen, autoplay, seekMs);
-        } else if (t.isNcm()) {
+        } else if (t.isNcm() || t.isEncrypted()) {
             resolveNcmAsync(t, gen, autoplay, seekMs);
         } else {
             startPlayer(t, t.uri, gen, autoplay, seekMs);
