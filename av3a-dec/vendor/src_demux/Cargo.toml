@@ -1,0 +1,17 @@
+[package]
+name = "av3a-demux"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room AVS3 Audio Vivid (av3a) AATF bitstream demuxer: BitReader, frame header parser, frame iterator. Written from T/AI 109.3 appendix A syntax only."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "av3a_demux"
+path = "src/lib.rs"
+
+[[bin]]
+name = "av3a-demux-stats"
+path = "src/main.rs"
+
+[dependencies]
+
