@@ -20,10 +20,8 @@ import java.util.List;
  *   2. ACTION_OPEN_DOCUMENT + setPackage(厂商管理器包名)，同样逐个试
  *   3. 都拉不起 -> 回退原生 SAF（ACTION_OPEN_DOCUMENT），并 Toast 人话提示
  *
- * 尝试顺序（选目录）：
- *   1. ACTION_OPEN_DOCUMENT_TREE + setPackage(厂商管理器包名)，逐个试
- *   2. ACTION_GET_CONTENT type=vnd.android.document/directory + 厂商包名，逐个试
- *   3. 都拉不起 -> 回退原生 SAF 目录树，并 Toast 人话提示
+ * 选目录：只用 ACTION_OPEN_DOCUMENT_TREE 系统文件夹选择器。
+ *   不能用 ACTION_GET_CONTENT，厂商管理器会当选文件（用户实测选出来是文件）。
  *
  * 注意：厂商管理器回传的 Uri 可能是 content:// 也可能是 file://，
  * 读取侧（ContentResolver.openInputStream / queryName 兜底）两种都能处理。
@@ -114,42 +112,15 @@ final class FilePicker {
     }
 
     /**
-     * 选目录：优先厂商系统文件管理器，回退原生 SAF 目录树。
-     * initialDocId 非空时（如 primary:Download/netease/cloudmusic/Music）
-     * 回退 SAF 时直达该目录。
+     * 选文件夹：只用 ACTION_OPEN_DOCUMENT_TREE（系统文件夹选择器，
+     * 进到目标文件夹后点底部「使用此文件夹」确认）。
+     * 绝不用 ACTION_GET_CONTENT——厂商管理器会把它当选文件，选出来的是文件不是文件夹。
+     * initialDocId 非空时（如 primary:Download/netease/cloudmusic/Music）直达该目录。
      */
     static void pickDirectory(Activity act, int reqCode, boolean write, String initialDocId) {
         int flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
             | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
             | (write ? Intent.FLAG_GRANT_WRITE_URI_PERMISSION : 0);
-        // 1) ACTION_OPEN_DOCUMENT_TREE 指定厂商管理器
-        for (String pkg : VENDOR_MANAGERS) {
-            Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-            it.addFlags(flags);
-            it.setPackage(pkg);
-            if (canResolve(act, it)) {
-                try {
-                    act.startActivityForResult(it, reqCode);
-                    return;
-                } catch (Exception ignored) { }
-            }
-        }
-        // 2) ACTION_GET_CONTENT 目录类型指定厂商管理器
-        for (String pkg : VENDOR_MANAGERS) {
-            Intent it = new Intent(Intent.ACTION_GET_CONTENT);
-            it.addCategory(Intent.CATEGORY_OPENABLE);
-            it.setType("vnd.android.document/directory");
-            it.addFlags(flags);
-            it.setPackage(pkg);
-            if (canResolve(act, it)) {
-                try {
-                    act.startActivityForResult(it, reqCode);
-                    return;
-                } catch (Exception ignored) { }
-            }
-        }
-        // 3) 回退原生 SAF 目录树
-        Toast.makeText(act, "系统文件管理器不支持选目录，用系统选择器选目录", Toast.LENGTH_SHORT).show();
         Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
         it.addFlags(flags);
         if (initialDocId != null && Build.VERSION.SDK_INT >= 26) {
@@ -160,6 +131,6 @@ final class FilePicker {
             } catch (Exception ignored) { }
         }
         try { act.startActivityForResult(it, reqCode); }
-        catch (Exception e) { Toast.makeText(act, "打不开目录选择", Toast.LENGTH_LONG).show(); }
+        catch (Exception e) { Toast.makeText(act, "打不开文件夹选择", Toast.LENGTH_LONG).show(); }
     }
 }

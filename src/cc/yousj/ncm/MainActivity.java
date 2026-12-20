@@ -26,7 +26,13 @@ import android.database.Cursor;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.text.InputType;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -85,14 +91,22 @@ public class MainActivity extends Activity {
     static final String[] STEM_FMTS = {"flac","wav","mp3","m4a","mp4","ogg","opus","webm"};
     int formatMode = 0;
     boolean convertEnhance = false;
-    Button convertEnhanceBtn, updateBtn;
+    Button convertEnhanceBtn, updateBtn, accountBtn, myJobsBtn;
+    TextView accountTv;
+    volatile boolean updateCancelled = false;
+    volatile HttpURLConnection updateConn;
+    volatile boolean jobWatchRunning = false;
     final List<Job> jobs = new ArrayList<>();
     LinearLayout listBox;
     TextView statusTv, countTv;
     Button pickBtn, startBtn;
     ProgressBar progress;
     final List<Button> chipBtns = new ArrayList<>();
+    // exec 只跑转换/分轨这类长任务（云端轮询可达几十分钟）；
+    // 保存/下载/扫描/检查更新走 ioExec，绝不排在长任务后面静默等待
     final ExecutorService exec = Executors.newSingleThreadExecutor();
+    final ExecutorService ioExec = Executors.newCachedThreadPool();
+    volatile boolean saveAllRunning = false, stemsSaveAllRunning = false, updating = false;
     volatile boolean running = false;
     ScrollView scrollView;
     Button tab1Btn, tab2Btn, tab3Btn;
@@ -101,10 +115,11 @@ public class MainActivity extends Activity {
     int currentTab = 0;
     boolean pickForStems = false;
     LinearLayout stemsBox, stemsResultsBox;
-    TextView stemsSelTv, stemsStatusTv;
+    TextView stemsSelTv, stemsStatusTv, stemsElapsedTv;
+    volatile JSONObject stemsLastJob; volatile long stemsJobFetchedAtMs; volatile boolean stemsTickerOn;
     ProgressBar stemsProgress;
     Button stemsStartBtn, stemsSaveAllBtn;
-    Job stemsSelected;
+    final List<Job> stemsQueue = new ArrayList<>(); // 多选分轨队列，逐首排队分
     int stemsFormat = 0; // STEM_FMTS 下标
     int stemsQuality = 0; //0 standard 1 max
     boolean stemsEnhance = true;
@@ -115,6 +130,7 @@ public class MainActivity extends Activity {
     static class StemFile {
         String jobId, name, label; long size;
         Uri outUri; File tmp; boolean saved;
+        volatile boolean busy = false; // 保存/下载播放进行中，防重复点
         Button saveBtn; TextView stateTv;
     }
 
@@ -125,6 +141,10 @@ public class MainActivity extends Activity {
         int state = 0; //0待处理 1处理中 2完成 3失败
         String msg = "等待转换";
         Uri outUri; String outName; File tmpResult; boolean saved; Button saveBtn;
+        volatile boolean saving = false;
+        String badReason = null; // 入库检测出的损坏原因，非空=已损坏不可转换/播放
+        String verifyNote = null; // 降级验证（头部解析）通过时的原因记录，显示在完成行
+        long metaDurationMs = 0; // 元信息时长，转换后验证按 ±5 秒口径对比
         final List<File> resultFiles = new ArrayList<>();
         final List<String> resultNames = new ArrayList<>();
         LinearLayout row; ImageView coverIv; TextView titleTv, subTv, stateTv;
@@ -185,7 +205,7 @@ public class MainActivity extends Activity {
         LinearLayout headRight = new LinearLayout(this);
         headRight.setOrientation(LinearLayout.HORIZONTAL);
         headRight.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        TextView ver = tv("v1.4.1", 12, MUTED, false);
+        TextView ver = tv("v1.5.9", 12, MUTED, false);
         headRight.addView(ver);
         updateBtn = new Button(this);
         updateBtn.setText("检查更新");
@@ -201,6 +221,40 @@ public class MainActivity extends Activity {
         headRight.addView(updateBtn, upLp);
         head.addView(headRight, new LinearLayout.LayoutParams(0, -2, 1f));
         root.addView(head);
+
+        // 统一账号条：登录后任务绑账号，重启不丢、完成有通知
+        LinearLayout acctBar = new LinearLayout(this);
+        acctBar.setOrientation(LinearLayout.HORIZONTAL);
+        acctBar.setGravity(Gravity.CENTER_VERTICAL);
+        acctBar.setBackground(bg(CARD, 14, LINE, 1));
+        acctBar.setPadding(dp(14), dp(10), dp(10), dp(10));
+        accountTv = tv("未登录 · 登录后转换/分轨任务重启不丢", 12.5f, MUTED, false);
+        acctBar.addView(accountTv, new LinearLayout.LayoutParams(0, -2, 1f));
+        myJobsBtn = new Button(this);
+        myJobsBtn.setText("我的任务"); myJobsBtn.setTextSize(12.5f); myJobsBtn.setAllCaps(false);
+        myJobsBtn.setTextColor(AMBER); myJobsBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        myJobsBtn.setMinHeight(0); myJobsBtn.setMinimumHeight(0);
+        myJobsBtn.setMinWidth(0); myJobsBtn.setMinimumWidth(0);
+        myJobsBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
+        myJobsBtn.setBackground(bg(CARD2, 999, LINE, 1));
+        myJobsBtn.setOnClickListener(v -> showMyJobs());
+        acctBar.addView(myJobsBtn, new LinearLayout.LayoutParams(-2, dp(34)));
+        accountBtn = new Button(this);
+        accountBtn.setText("登录"); accountBtn.setTextSize(12.5f); accountBtn.setAllCaps(false);
+        accountBtn.setTextColor(BG); accountBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        accountBtn.setMinHeight(0); accountBtn.setMinimumHeight(0);
+        accountBtn.setMinWidth(0); accountBtn.setMinimumWidth(0);
+        accountBtn.setPadding(dp(14), dp(6), dp(14), dp(6));
+        accountBtn.setBackground(bg(AMBER, 999, AMBER, 1));
+        accountBtn.setOnClickListener(v -> onAccountClick());
+        LinearLayout.LayoutParams acctLp = new LinearLayout.LayoutParams(-2, dp(34));
+        acctLp.leftMargin = dp(8);
+        acctBar.addView(accountBtn, acctLp);
+        root.addView(acctBar, marginTop(14));
+        refreshAccountUi();
+        startJobWatcher();
+        if (getIntent() != null && getIntent().getBooleanExtra("open_my_jobs", false))
+            scroll.postDelayed(this::showMyJobs, 600);
 
         TextView h1 = tv("音频工坊", 24, INK, true);
         h1.setIncludeFontPadding(false);
@@ -258,7 +312,7 @@ public class MainActivity extends Activity {
                 Button c = new Button(this);
                 c.setText(CONVERT_FMTS[idx] + "\n" + chipSubs[idx]);
                 c.setTextSize(13.5f); c.setAllCaps(false);
-                c.setOnClickListener(v -> { if (!running) { formatMode = idx; refreshChips(); } });
+                c.setOnClickListener(v -> { if (running) toast("正在转换，转换完再换格式"); else { formatMode = idx; refreshChips(); } });
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(52), 1f);
                 if (col > 0) lp.leftMargin = dp(8);
                 chips.addView(c, lp);
@@ -269,7 +323,7 @@ public class MainActivity extends Activity {
         refreshChips();
         // 增强开关行（默认关）
         convertEnhanceBtn = toggleRow("音质增强", "Yousj Enhance · 开了多给一份增强版，原版保留");
-        convertEnhanceBtn.setOnClickListener(v -> { if (!running) { convertEnhance = !convertEnhance; refreshConvertToggles(); } });
+        convertEnhanceBtn.setOnClickListener(v -> { if (running) toast("正在转换，转换完再改增强"); else { convertEnhance = !convertEnhance; refreshConvertToggles(); } });
         pageConvert.addView(convertEnhanceBtn, marginTop(14));
         refreshConvertToggles();
 
@@ -283,10 +337,10 @@ public class MainActivity extends Activity {
         pageConvert.addView(pickBtn, marginTop(8));
 
         pageConvert.addView(sectionLabel("输出目录"), marginTop(16));
-        outDirTv = tv(outDirDisplay(), 13.5f, AMBER, false);
+        outDirTv = tv("输出文件夹：" + outDirDisplay(), 13.5f, AMBER, false);
         outDirTv.setPadding(0, dp(6), 0, 0);
         pageConvert.addView(outDirTv);
-        Button outDirBtn = bigButton("用系统文件管理器选择输出目录（记住）", CARD2, INK);
+        Button outDirBtn = bigButton("选择输出文件夹（记住）", CARD2, INK);
         outDirBtn.setOnClickListener(v -> requestOutTree());
         pageConvert.addView(outDirBtn, marginTop(10));
 
@@ -307,6 +361,10 @@ public class MainActivity extends Activity {
 
         statusTv = tv("正在找网易云下载目录 Download/netease/cloudmusic/Music 里的 .ncm…", 13, MUTED, false);
         statusTv.setLineSpacing(dp(3), 1f);
+        statusTv.setOnClickListener(v -> {
+            CharSequence cur = statusTv.getText();
+            if (cur != null && cur.length() > 24) showErrorDialog("状态全文", cur.toString());
+        });
         pageConvert.addView(statusTv, marginTop(12));
 
         LinearLayout listHead = new LinearLayout(this);
@@ -386,12 +444,17 @@ public class MainActivity extends Activity {
 
     // 默认扫描网易云目录：直读能读就直读；否则用记住的 SAF 授权；都没有时引导授权一次
     void scanNetease(boolean userTapped) {
-        exec.execute(() -> {
+        if (userTapped) {
+            statusTv.setText("正在扫描网易云目录…");
+            if (scanBtn != null) btnBusy(scanBtn, "扫描中…");
+        }
+        ioExec.execute(() -> {
             // 1) 直读默认目录（部分机型/已授权时可用）
             List<Uri> found = new ArrayList<>();
             scanDirDirect(new File(NETEASE_DIR), 0, found);
             if (!found.isEmpty()) {
                 runOnUiThread(() -> {
+                    if (scanBtn != null) btnReady(scanBtn, "扫描网易云目录找 NCM");
                     int added = 0;
                     for (Uri u : found) if (addJob(u)) added++;
                     statusTv.setText("已在网易云目录找到 " + found.size() + " 个 NCM" +
@@ -408,6 +471,7 @@ public class MainActivity extends Activity {
             }
             // 3) 首次：引导授权（打开选择器时直达网易云目录）
             runOnUiThread(() -> {
+                if (scanBtn != null) btnReady(scanBtn, "扫描网易云目录找 NCM");
                 if (userTapped) requestTree();
                 else statusTv.setText("网易云的歌在 Download/netease/cloudmusic/Music。点「扫描网易云目录找 NCM」授权一次，以后打开就自动列出来，不用每次翻文件夹。");
             });
@@ -432,13 +496,15 @@ public class MainActivity extends Activity {
     }
 
     void scanTree(Uri tree) {
-        exec.execute(() -> {
+        statusTv.setText("正在扫描目录…");
+        ioExec.execute(() -> {
             List<Uri> found = new ArrayList<>();
             try {
                 if ("file".equals(tree.getScheme())) {
                     // 厂商文件管理器回传的本地目录
                     scanDirDirect(new File(tree.getPath()), 0, found);
                     runOnUiThread(() -> {
+                        if (scanBtn != null) btnReady(scanBtn, "扫描网易云目录找 NCM");
                         int added = 0;
                         for (Uri u : found) if (addJob(u)) added++;
                         statusTv.setText(found.isEmpty()
@@ -451,11 +517,15 @@ public class MainActivity extends Activity {
                 String rootId = DocumentsContract.getTreeDocumentId(tree);
                 scanTreeRec(tree, rootId, 0, found);
             } catch (Exception e) {
-                runOnUiThread(() -> statusTv.setText("记住的目录授权失效了，点「扫描网易云目录找 NCM」重新授权一次。"));
+                runOnUiThread(() -> {
+                    if (scanBtn != null) btnReady(scanBtn, "扫描网易云目录找 NCM");
+                    statusTv.setText("记住的目录授权失效了，点「扫描网易云目录找 NCM」重新授权一次。");
+                });
                 getSharedPreferences("ncm", MODE_PRIVATE).edit().remove("tree_uri").apply();
                 return;
             }
             runOnUiThread(() -> {
+                if (scanBtn != null) btnReady(scanBtn, "扫描网易云目录找 NCM");
                 int added = 0;
                 for (Uri u : found) if (addJob(u)) added++;
                 if (found.isEmpty())
@@ -521,14 +591,27 @@ public class MainActivity extends Activity {
         if (req == REQ_OUT_TREE) {
             if (res == RESULT_OK && data != null && data.getData() != null) {
                 Uri tree = data.getData();
+                // 只认文件夹：回传的不是目录树就拒绝，不把文件当输出目录存
+                boolean isDir = DocumentsContract.isTreeUri(tree);
+                if (!isDir && "file".equals(tree.getScheme()))
+                    isDir = new File(tree.getPath()).isDirectory();
+                if (!isDir) {
+                    toast("选的不是文件夹，请进到目标文件夹后点「使用此文件夹」");
+                    return;
+                }
                 try {
-                    getContentResolver().takePersistableUriPermission(tree,
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                    int takeFlags = data.getFlags()
+                        & (Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                    if (takeFlags == 0) takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+                    getContentResolver().takePersistableUriPermission(tree, takeFlags);
                 } catch (Exception ignored) {}
                 getSharedPreferences("ncm", MODE_PRIVATE).edit()
                     .putString("out_tree_uri", tree.toString()).apply();
-                outDirTv.setText(outDirDisplay());
-                toast("输出目录记住了");
+                if (stemsOutDirTv != null) stemsOutDirTv.setText("保存到：" + outDirDisplay());
+                outDirTv.setText("输出文件夹：" + outDirDisplay());
+                toast("输出文件夹记住了：" + outDirDisplay());
             }
             return;
         }
@@ -543,8 +626,11 @@ public class MainActivity extends Activity {
             if (addJob(data.getData())) added++;
         }
         if (added > 0 && pickForStems && jobs.size() > before) {
-            selectForStems(jobs.get(before));
-        } else if (added > 0) statusTv.setText("已加入 " + added + " 个文件，选好格式点「开始转换」。");
+            for (int i = before; i < jobs.size(); i++)
+                if (!stemsQueue.contains(jobs.get(i))) stemsQueue.add(jobs.get(i));
+            refreshStemsSelText(); showPage(1);
+            toast("已加入分轨队列 " + added + " 首，队列共 " + stemsQueue.size() + " 首");
+        } else if (added > 0) statusTv.setText("已加入 " + added + " 个文件到转换队列（共 " + jobs.size() + " 个），误加的点行上 ✕ 移除，选好格式点「开始转换」逐个解密。");
         else toast("没有可加入的文件");
         pickForStems = false;
         refreshStemsSongList(); refreshPlayerList();
@@ -562,8 +648,8 @@ public class MainActivity extends Activity {
         jobs.add(j);
         listBox.addView(buildRow(j), marginTop(jobs.size() > 1 ? 10 : 0));
         countTv.setText("共 " + jobs.size() + " 个");
-        // 后台读 NCM 元信息显示封面歌名
-        exec.execute(() -> {
+        // 后台读 NCM 元信息显示封面歌名 + 入库前文件好坏检测（ioExec，不排转换/分轨的队）
+        ioExec.execute(() -> {
             try {
                 if (j.name.toLowerCase(Locale.ROOT).endsWith(".ncm")) {
                     byte[] head = readAll(uri, 4 * 1024 * 1024);
@@ -571,27 +657,61 @@ public class MainActivity extends Activity {
                     if (m != null) {
                         j.title = m.title != null ? m.title : j.title;
                         j.artist = m.artist; j.album = m.album; j.fmt = m.format; j.cover = m.cover;
-                        runOnUiThread(() -> refreshRow(j));
+                        j.metaDurationMs = m.durationMs;
                     }
                 }
             } catch (Exception ignored) {}
+            // 坏文件入库就标出来，不要混进正常列表点开才报错
+            try {
+                AudioCheck.Result chk = AudioCheck.checkUri(this, uri, j.name);
+                if (!chk.ok) {
+                    j.badReason = chk.reason;
+                    j.state = 3;
+                    boolean av3a = AudioCheck.isAv3aMsg(chk.reason);
+                    j.msg = av3a ? chk.reason : "已损坏：" + chk.reason;
+                    runOnUiThread(() -> {
+                        refreshRow(j);
+                        toast(av3a ? j.name + " 是三维声版本，点播放看解决办法"
+                                   : j.name + " 已损坏，原因看这一行，不会转换");
+                    });
+                    return;
+                }
+            } catch (Exception ignored) {}
+            runOnUiThread(() -> refreshRow(j));
         });
         refreshStemsSongList();
         return true;
     }
 
+    void removeJob(Job j) {
+        if (j.state == 1 || j.saving) { toast("这首正在处理，处理完再移除"); return; }
+        if (stemsRunning && stemsQueue.contains(j)) { toast("这首正在分轨队列里，分轨完再移除"); return; }
+        jobs.remove(j);
+        stemsQueue.remove(j);
+        if (j.row != null && listBox != null) listBox.removeView(j.row);
+        if (j.tmpResult != null) j.tmpResult.delete();
+        for (File f : j.resultFiles) f.delete();
+        countTv.setText("共 " + jobs.size() + " 个");
+        refreshStemsSongList(); refreshPlayerList(); refreshStemsSelText();
+        toast("已移除「" + j.name + "」，不会转换/分轨");
+    }
+
     View buildRow(Job j) {
+        // 行改上下两层：上层封面+歌名+按钮，下层状态/报错整行宽完整换行，
+        // 长报错不再和按钮挤一行被顶出屏幕截断
         LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setOrientation(LinearLayout.VERTICAL);
         row.setBackground(bg(CARD, 14, LINE, 1));
         row.setPadding(dp(12), dp(11), dp(12), dp(11));
         j.row = row;
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
         ImageView iv = new ImageView(this);
         iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
         iv.setBackground(bg(CARD2, 12, LINE, 1));
         j.coverIv = iv;
-        row.addView(iv, new LinearLayout.LayoutParams(dp(46), dp(46)));
+        top.addView(iv, new LinearLayout.LayoutParams(dp(46), dp(46)));
         LinearLayout texts = new LinearLayout(this);
         texts.setOrientation(LinearLayout.VERTICAL);
         texts.setPadding(dp(12), 0, dp(8), 0);
@@ -600,28 +720,33 @@ public class MainActivity extends Activity {
         j.subTv = tv(subText(j), 12.5f, MUTED, false);
         j.subTv.setMaxLines(1); j.subTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
         texts.addView(j.titleTv); texts.addView(j.subTv);
-        row.addView(texts, new LinearLayout.LayoutParams(0, -2, 1f));
-        j.stateTv = tv(j.msg, 12.5f, MUTED, false);
-        j.stateTv.setGravity(Gravity.END);
-        row.addView(j.stateTv);
+        top.addView(texts, new LinearLayout.LayoutParams(0, -2, 1f));
         Button playBtn = new Button(this);
         playBtn.setText("播放");
         playBtn.setTextSize(13); playBtn.setAllCaps(false);
         playBtn.setTextColor(AMBER); playBtn.setTypeface(Typeface.DEFAULT_BOLD);
         playBtn.setBackground(bg(CARD2, 12, LINE, 1));
-        playBtn.setOnClickListener(v -> playJobDirect(j));
+        playBtn.setOnClickListener(v -> {
+            if (j.badReason != null) { showBadDialog(j, "建议删除后重新下载"); return; }
+            btnBusy(playBtn, "打开中…");
+            playBtn.postDelayed(() -> btnReady(playBtn, "播放"), 1200);
+            playJobDirect(j);
+        });
         LinearLayout.LayoutParams plLp = new LinearLayout.LayoutParams(dp(52), dp(36));
         plLp.leftMargin = dp(10);
-        row.addView(playBtn, plLp);
+        top.addView(playBtn, plLp);
         Button stemBtn = new Button(this);
         stemBtn.setText("分轨");
         stemBtn.setTextSize(13); stemBtn.setAllCaps(false);
         stemBtn.setTextColor(AMBER); stemBtn.setTypeface(Typeface.DEFAULT_BOLD);
         stemBtn.setBackground(bg(CARD2, 12, LINE, 1));
-        stemBtn.setOnClickListener(v -> selectForStems(j));
+        stemBtn.setOnClickListener(v -> {
+            if (j.badReason != null) { showBadDialog(j, "不能分轨，建议删除后重新下载"); return; }
+            selectForStems(j);
+        });
         LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(dp(52), dp(36));
         stLp.leftMargin = dp(10);
-        row.addView(stemBtn, stLp);
+        top.addView(stemBtn, stLp);
         j.saveBtn = new Button(this);
         j.saveBtn.setText("保存");
         j.saveBtn.setTextSize(13); j.saveBtn.setAllCaps(false);
@@ -629,11 +754,38 @@ public class MainActivity extends Activity {
         j.saveBtn.setBackground(bg(AMBER, 12, 0, 0));
         j.saveBtn.setVisibility(View.GONE);
         j.saveBtn.setOnClickListener(v -> saveOne(j));
-        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(dp(56), dp(36));
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(-2, dp(36));
+        j.saveBtn.setMinWidth(dp(56)); j.saveBtn.setPadding(dp(10), 0, dp(10), 0);
         sbLp.leftMargin = dp(10);
-        row.addView(j.saveBtn, sbLp);
+        top.addView(j.saveBtn, sbLp);
+        Button rmBtn = new Button(this);
+        rmBtn.setText("✕");
+        rmBtn.setTextSize(15); rmBtn.setAllCaps(false);
+        rmBtn.setTextColor(RED); rmBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        rmBtn.setBackground(bg(CARD2, 12, LINE, 1));
+        rmBtn.setMinWidth(0); rmBtn.setMinimumWidth(0);
+        rmBtn.setPadding(0, 0, 0, 0);
+        rmBtn.setContentDescription("移除这个文件，不转换");
+        rmBtn.setOnClickListener(v -> removeJob(j));
+        LinearLayout.LayoutParams rmLp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        rmLp.leftMargin = dp(8);
+        top.addView(rmBtn, rmLp);
+        row.addView(top);
+        // 状态/报错：整行宽、完整换行不截断，行高自适应；点开看全文弹窗可复制
+        j.stateTv = tv(j.msg, 12.5f, MUTED, false);
+        j.stateTv.setLineSpacing(dp(2), 1f);
+        j.stateTv.setPadding(0, dp(8), 0, 0);
+        j.stateTv.setOnClickListener(v -> {
+            if (j.state == 3 || (j.msg != null && j.msg.length() > 24))
+                showErrorDialog(j.state == 3 ? "报错全文" : "状态全文",
+                    j.name + "\n" + j.msg);
+        });
+        row.addView(j.stateTv, new LinearLayout.LayoutParams(-1, -2));
         row.setOnClickListener(v -> {
-            if (j.state == 2 && j.outUri != null) openOut(j);
+            if (j.state == 3 && j.msg != null) showErrorDialog("报错全文", j.name + "\n" + j.msg);
+            else if (j.state == 2 && j.outUri != null) { toast("正在打开播放器…"); openOut(j); }
+            else if (j.saving) toast("正在保存，稍等一下");
+            else if (j.state == 2) toast("还没保存，点右边「保存」存好就能播");
         });
         return row;
     }
@@ -650,9 +802,10 @@ public class MainActivity extends Activity {
     void refreshRow(Job j) {
         j.titleTv.setText(j.title);
         j.subTv.setText(subText(j));
-        j.stateTv.setText(j.msg);
+        j.stateTv.setText(j.state == 3 && j.msg != null
+            ? j.msg + "\n（点这里看全文，可复制）" : j.msg);
         j.stateTv.setTextColor(j.state == 2 ? GREEN : j.state == 3 ? RED : j.state == 1 ? AMBER : MUTED);
-        if (j.saveBtn != null) {
+        if (j.saveBtn != null && !j.saving) {
             j.saveBtn.setVisibility(j.state == 2 && !j.saved ? View.VISIBLE : View.GONE);
         }
         if (j.cover != null) {
@@ -682,10 +835,19 @@ public class MainActivity extends Activity {
     }
 
     void startConvert() {
-        if (running) return;
+        if (running) { toast("正在转换，稍等一下"); return; }
         List<Job> todo = new ArrayList<>();
-        for (Job j : jobs) if (j.state != 2) todo.add(j);
-        if (todo.isEmpty()) { toast(jobs.isEmpty() ? "先选文件" : "都转换完了"); return; }
+        int badCount = 0;
+        for (Job j : jobs) {
+            if (j.badReason != null) { badCount++; continue; } // 坏文件转换前就拦下
+            if (j.state != 2) todo.add(j);
+        }
+        if (todo.isEmpty()) {
+            toast(jobs.isEmpty() ? "先选文件"
+                : badCount > 0 ? "剩下的 " + badCount + " 个文件已损坏，已跳过，建议删除后重新下载"
+                : "都转换完了");
+            return;
+        }
         running = true;
         pickBtn.setEnabled(false); startBtn.setEnabled(false);
         startBtn.setText("转换中…");
@@ -698,13 +860,28 @@ public class MainActivity extends Activity {
                 j.state = 1; j.msg = "转换中";
                 runOnUiThread(() -> refreshRow(j));
                 try {
-                    if (convertEnhance || mode >= 3) convertCloudOne(j, mode);
-                    else convertOne(j, mode);
-                    j.state = 2; j.msg = "完成 · 待保存"; ok++;
+                    // 转换后验证没通过会自动重试一次，源文件本身坏的不重试
+                    try {
+                        if (convertEnhance || mode >= 3) convertCloudOne(j, mode);
+                        else convertOne(j, mode);
+                    } catch (Exception first) {
+                        if (j.badReason != null) throw first;
+                        runOnUiThread(() -> { j.msg = "验证没通过，自动重试中"; refreshRow(j); });
+                        if (convertEnhance || mode >= 3) convertCloudOne(j, mode);
+                        else convertOne(j, mode);
+                    }
+                    j.state = 2; j.msg = "完成 · 已验证可播 · 待保存"
+                        + (j.verifyNote == null ? "" : "（" + j.verifyNote + "）"); ok++;
+                } catch (OutOfMemoryError e) {
+                    System.gc();
+                    j.state = 3;
+                    j.msg = "失败：文件太大内存不足，已跳过这首（其它首继续）";
+                    runOnUiThread(() -> toast(j.name + " 太大内存不足，已跳过"));
                 } catch (Exception e) {
-                    j.state = 3; j.msg = "失败";
+                    j.state = 3;
                     final String em = e.getMessage();
-                    runOnUiThread(() -> toast(j.name + "：" + (em == null ? "转换失败" : em)));
+                    j.msg = "失败：" + (em == null ? "转换失败" : em);
+                    runOnUiThread(() -> toast(j.name + " 转换失败，原因看这一行"));
                 }
                 done++;
                 final int d = done;
@@ -717,59 +894,88 @@ public class MainActivity extends Activity {
                 startBtn.setText("开始转换");
                 progress.setVisibility(View.GONE);
                 statusTv.setText("转换完成 " + okF + "/" + total + "。不会自动保存，点每行「保存」存单个，或点「全部保存到输出目录」。");
+                btnReady(saveAllBtn, "全部保存到输出目录");
                 saveAllBtn.setVisibility(okF > 0 ? View.VISIBLE : View.GONE);
             });
         });
     }
 
     void convertOne(Job j, int mode) throws Exception {
+        // 全流式：超清母带几百 MB 也不整文件进内存（旧版 readAll+validate整拷贝+decrypt整拷贝爆内存闪退）
         boolean isNcm = j.name.toLowerCase(Locale.ROOT).endsWith(".ncm");
-        byte[] audio; String srcFmt;
-        if (isNcm) {
-            byte[] data = readAll(j.uri, -1);
-            Ncm.Result r = Ncm.decrypt(data);
-            audio = r.audio; srcFmt = r.format;
-            if (r.meta != null) {
-                if (r.meta.title != null) j.title = r.meta.title;
-                j.artist = r.meta.artist; j.album = r.meta.album; j.cover = r.meta.cover;
-            }
-        } else {
-            audio = readAll(j.uri, -1);
-            srcFmt = extOf(j.name);
-            if (srcFmt.isEmpty()) srcFmt = sniff(audio);
-        }
-        String base = safeName(j.title != null && !j.title.isEmpty() ? j.title : stripExt(j.name));
-        if (j.artist != null && !j.artist.isEmpty() && !base.contains(j.artist)) base = safeName(j.artist + " - " + base);
-
-        File tmpIn = null, tmpOut = null;
+        File tmpIn = new File(getCacheDir(), "in_" + System.nanoTime() + ".bin");
+        File tmpOut = null;
+        String srcFmt;
         try {
-            byte[] outBytes; String outExt;
-            if (mode == 0) {
-                outExt = srcFmt;
-                outBytes = audio;
-                if ("mp3".equals(srcFmt)) outBytes = Id3.embed(audio, j.title, j.artist, j.album, j.cover);
+            if (isNcm) {
+                Ncm.Result r;
+                try (InputStream in = openUri(j.uri)) {
+                    r = Ncm.decryptStreamToFile(in, tmpIn);
+                } catch (Exception e) {
+                    if (AudioCheck.isAv3aMsg(e.getMessage())) j.badReason = e.getMessage();
+                    throw e;
+                }
+                srcFmt = r.format;
+                if (r.meta != null) {
+                    if (r.meta.title != null) j.title = r.meta.title;
+                    j.artist = r.meta.artist; j.album = r.meta.album; j.cover = r.meta.cover;
+                    j.metaDurationMs = r.meta.durationMs;
+                }
             } else {
-                tmpIn = writeTemp(audio, "." + srcFmt);
+                byte[] head = readAll(j.uri, 1024 * 1024);
+                AudioCheck.Result pre = AudioCheck.checkHeader(head, j.size > 0 ? j.size : head.length, j.name);
+                if (!pre.ok) {
+                    j.badReason = pre.reason;
+                    throw new Exception(AudioCheck.isAv3aMsg(pre.reason)
+                        ? pre.reason : "这个文件已损坏：" + pre.reason);
+                }
+                srcFmt = pre.format;
+                try (InputStream in = openUri(j.uri);
+                     OutputStream os = new BufferedOutputStream(new FileOutputStream(tmpIn), 262144)) {
+                    byte[] buf = new byte[262144]; int n;
+                    while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                }
+            }
+            String base = safeName(j.title != null && !j.title.isEmpty() ? j.title : stripExt(j.name));
+            if (j.artist != null && !j.artist.isEmpty() && !base.contains(j.artist)) base = safeName(j.artist + " - " + base);
+            File resDir = new File(getCacheDir(), "results");
+            if (!resDir.exists()) resDir.mkdirs();
+            String outExt; File rf;
+            if (mode == 0) {
+                outExt = srcFmt == null || srcFmt.isEmpty() ? extOf(j.name) : srcFmt;
+                String outName0 = base + "." + outExt;
+                rf = new File(resDir, System.nanoTime() + "_" + outName0);
+                if ("mp3".equals(outExt) && tmpIn.length() <= 60L * 1024 * 1024) {
+                    byte[] audio = readFile(tmpIn);
+                    byte[] outBytes = Id3.embed(audio, j.title, j.artist, j.album, j.cover);
+                    try (FileOutputStream fos = new FileOutputStream(rf)) { fos.write(outBytes); }
+                } else {
+                    copyFile(tmpIn, rf);
+                }
+                j.outName = outName0;
+            } else {
                 outExt = mode == 1 ? "wav" : "m4a";
                 tmpOut = new File(getCacheDir(), "out_" + System.nanoTime() + "." + outExt);
                 if (mode == 1) Transcoder.toWav(tmpIn, tmpOut);
                 else Transcoder.toM4a(tmpIn, tmpOut);
-                outBytes = readFile(tmpOut);
+                String outName0 = base + "." + outExt;
+                rf = new File(resDir, System.nanoTime() + "_" + outName0);
+                copyFile(tmpOut, rf);
+                j.outName = outName0;
             }
-            String outName = base + "." + outExt;
-            File resDir = new File(getCacheDir(), "results");
-            if (!resDir.exists()) resDir.mkdirs();
-            File rf = new File(resDir, System.nanoTime() + "_" + outName);
-            try (FileOutputStream fos = new FileOutputStream(rf)) { fos.write(outBytes); }
+            AudioCheck.Result post = AudioCheck.checkFile(rf, false, j.metaDurationMs);
+            if (!post.ok) {
+                rf.delete();
+                throw new Exception("转换后验证没通过：" + post.reason);
+            }
+            j.verifyNote = post.note;
             j.tmpResult = rf;
-            j.outName = outName;
             j.saved = false; j.outUri = null;
         } finally {
-            if (tmpIn != null) tmpIn.delete();
+            tmpIn.delete();
             if (tmpOut != null) tmpOut.delete();
         }
     }
-
 
     String outDirDisplay() {
         String saved = getSharedPreferences("ncm", MODE_PRIVATE).getString("out_tree_uri", null);
@@ -794,69 +1000,135 @@ public class MainActivity extends Activity {
     }
 
     void saveOne(Job j) {
-        if (j.tmpResult == null || j.saved) return;
-        j.saveBtn.setEnabled(false);
-        exec.execute(() -> {
+        if (j.saved || j.saving) return;
+        if (j.tmpResult == null) { toast("还没有可保存的结果，先转换"); return; }
+        j.saving = true;
+        btnBusy(j.saveBtn, "保存中…");
+        j.msg = "保存中…"; j.stateTv.setText(j.msg); j.stateTv.setTextColor(AMBER);
+        ioExec.execute(() -> {
             try {
-                int n = saveJobResults(j);
+                int n = saveJobResults(j, (done, total) -> runOnUiThread(() -> {
+                    String t = progressText("保存中", done, total);
+                    j.saveBtn.setText(t); j.stateTv.setText(t);
+                }));
                 j.saved = true; j.msg = "已保存 · 点开播放";
-                runOnUiThread(() -> { refreshRow(j); toast("已保存 " + n + " 个文件"); });
+                runOnUiThread(() -> {
+                    j.saving = false;
+                    btnReady(j.saveBtn, "已保存");
+                    refreshRow(j); toast("已保存 " + n + " 个文件到 " + outDirDisplay());
+                });
             } catch (Exception e) {
-                runOnUiThread(() -> { j.saveBtn.setEnabled(true); toast("保存失败：" + e.getMessage()); });
+                runOnUiThread(() -> {
+                    j.saving = false;
+                    j.msg = "保存失败：" + errMsg(e) + "，点「重试保存」再试";
+                    j.stateTv.setText(j.msg); j.stateTv.setTextColor(RED);
+                    btnReady(j.saveBtn, "重试保存");
+                    toast("保存失败：" + errMsg(e) + "，点「重试保存」再试");
+                });
             }
         });
     }
 
-    int saveJobResults(Job j) throws Exception {
+    // 流式拷贝保存（不再整文件读进内存），cb 报累计进度
+    int saveJobResults(Job j, BytesCb cb) throws Exception {
         String savedTree = getSharedPreferences("ncm", MODE_PRIVATE).getString("out_tree_uri", null);
+        List<File> files = !j.resultFiles.isEmpty() ? j.resultFiles
+            : java.util.Collections.singletonList(j.tmpResult);
+        List<String> names = !j.resultFiles.isEmpty() ? j.resultNames
+            : java.util.Collections.singletonList(j.outName);
+        long total = 0;
+        for (File f : files) total += f.length();
+        final long totalF = total;
+        long[] base = {0};
         int n = 0;
-        if (!j.resultFiles.isEmpty()) {
-            for (int i = 0; i < j.resultFiles.size(); i++) {
-                byte[] bytes = readFile(j.resultFiles.get(i));
-                String name = j.resultNames.get(i);
-                Uri uri = savedTree != null ? saveToTree(Uri.parse(savedTree), name, bytes)
-                    : saveToDownloads(name, bytes, mimeOf(name));
-                if (n == 0) j.outUri = uri;
-                n++;
+        for (int i = 0; i < files.size(); i++) {
+            File src = files.get(i); String name = names.get(i);
+            final long b = base[0];
+            BytesCb sub = cb == null ? null : (done, t) -> cb.onBytes(b + done, totalF);
+            Uri uri = savedTree != null ? saveFileToTree(Uri.parse(savedTree), name, src, sub)
+                : saveFileToDownloads(name, src, sub);
+            // 保存后回读验证，坏了删掉已存副本明确报错，不留播不了的文件
+            AudioCheck.Result post = AudioCheck.checkUri(this, uri, name);
+            if (!post.ok) {
+                try {
+                    if ("file".equals(uri.getScheme())) new File(uri.getPath()).delete();
+                    else getContentResolver().delete(uri, null, null);
+                } catch (Exception ignored) {}
+                throw new Exception("保存后验证没通过，已删掉坏副本：" + post.reason);
             }
-        } else {
-            byte[] bytes = readFile(j.tmpResult);
-            j.outUri = savedTree != null ? saveToTree(Uri.parse(savedTree), j.outName, bytes)
-                : saveToDownloads(j.outName, bytes, mimeOf(j.outName));
-            n = 1;
+            if (n == 0) j.outUri = uri;
+            base[0] += src.length();
+            n++;
         }
         return n;
     }
 
     void saveAll() {
+        if (saveAllRunning) { toast("正在全部保存，稍等一下"); return; }
         List<Job> todo = new ArrayList<>();
-        for (Job j : jobs) if (j.state == 2 && !j.saved) todo.add(j);
+        for (Job j : jobs) if (j.state == 2 && !j.saved && !j.saving) todo.add(j);
         if (todo.isEmpty()) { toast("没有待保存的"); return; }
-        saveAllBtn.setEnabled(false);
-        exec.execute(() -> {
-            int ok = 0;
-            for (Job j : todo) {
+        saveAllRunning = true;
+        btnBusy(saveAllBtn, "保存中 0/" + todo.size());
+        statusTv.setText("正在保存 " + todo.size() + " 首到 " + outDirDisplay() + "…");
+        ioExec.execute(() -> {
+            int ok = 0; String firstErr = null;
+            for (int i = 0; i < todo.size(); i++) {
+                Job j = todo.get(i);
+                final int idx = i;
+                j.saving = true;
+                runOnUiThread(() -> {
+                    btnBusy(j.saveBtn, "保存中…");
+                    j.msg = "保存中…"; j.stateTv.setText(j.msg); j.stateTv.setTextColor(AMBER);
+                    saveAllBtn.setText("保存中 " + idx + "/" + todo.size());
+                });
                 try {
-                    saveJobResults(j);
+                    saveJobResults(j, (done, total) -> runOnUiThread(() -> {
+                        String t = progressText("保存中", done, total);
+                        j.saveBtn.setText(t); j.stateTv.setText(t);
+                        saveAllBtn.setText("保存中 " + idx + "/" + todo.size()
+                            + (total > 0 ? " · " + Math.min(100, done * 100 / total) + "%" : ""));
+                    }));
                     j.saved = true; j.msg = "已保存 · 点开播放"; ok++;
-                } catch (Exception ignored) {}
-                runOnUiThread(() -> refreshRow(j));
+                } catch (Exception e) {
+                    if (firstErr == null) firstErr = errMsg(e);
+                    j.msg = "保存失败：" + errMsg(e) + "，点「重试保存」再试";
+                    runOnUiThread(() -> {
+                        j.stateTv.setText(j.msg); j.stateTv.setTextColor(RED);
+                        btnReady(j.saveBtn, "重试保存");
+                    });
+                }
+                j.saving = false;
+                final int okNow = ok;
+                runOnUiThread(() -> {
+                    if (j.saved) { btnReady(j.saveBtn, "已保存"); refreshRow(j); }
+                    saveAllBtn.setText("保存中 " + okNow + "/" + todo.size());
+                });
             }
-            final int okF = ok;
+            final int okF = ok; final String errF = firstErr;
             runOnUiThread(() -> {
-                saveAllBtn.setEnabled(true);
-                statusTv.setText("已保存 " + okF + "/" + todo.size() + " 到 " + outDirDisplay());
+                saveAllRunning = false;
+                boolean allDone = okF == todo.size();
+                btnReady(saveAllBtn, allDone ? "全部已保存" : "全部保存到输出目录");
+                if (allDone) saveAllBtn.setEnabled(false);
+                statusTv.setText("已保存 " + okF + "/" + todo.size() + " 到 " + outDirDisplay()
+                    + (errF == null ? "" : "，失败原因：" + errF + "（失败行可点重试）"));
+                toast(allDone ? "全部保存好了（" + okF + " 首）"
+                    : "保存了 " + okF + "/" + todo.size() + "，失败的点行上「重试保存」");
             });
         });
     }
 
-    Uri saveToTree(Uri tree, String name, byte[] bytes) throws Exception {
+    Uri saveFileToTree(Uri tree, String name, File src, BytesCb cb) throws Exception {
         if ("file".equals(tree.getScheme())) {
             // 厂商文件管理器选的本地目录，直接写文件
             File dir = new File(tree.getPath());
             if (!dir.exists()) dir.mkdirs();
             File f = new File(dir, name);
-            try (FileOutputStream fos = new FileOutputStream(f)) { fos.write(bytes); }
+            try (InputStream is = new FileInputStream(src);
+                 OutputStream os = new FileOutputStream(f)) {
+                copyWithProgress(is, os, src.length(), cb);
+            }
             return Uri.fromFile(f);
         }
         String rootId = DocumentsContract.getTreeDocumentId(tree);
@@ -864,25 +1136,30 @@ public class MainActivity extends Activity {
         Uri created = DocumentsContract.createDocument(
             getContentResolver(), rootDoc, mimeOf(name), name);
         if (created == null) throw new Exception("在输出目录建不了文件");
-        try (OutputStream os = getContentResolver().openOutputStream(created)) {
+        try (OutputStream os = getContentResolver().openOutputStream(created);
+             InputStream is = new FileInputStream(src)) {
             if (os == null) throw new Exception("写不进输出目录");
-            os.write(bytes);
+            copyWithProgress(is, os, src.length(), cb);
         }
         return created;
     }
 
-    Uri saveToDownloads(String name, byte[] bytes, String mime) throws Exception {
+    Uri saveFileToDownloads(String name, File src, BytesCb cb) throws Exception {
         if (Build.VERSION.SDK_INT >= 29) {
             ContentValues cv = new ContentValues();
             cv.put(MediaStore.Downloads.DISPLAY_NAME, name);
-            cv.put(MediaStore.Downloads.MIME_TYPE, mime);
+            cv.put(MediaStore.Downloads.MIME_TYPE, mimeOf(name));
             cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Yousj音乐转换器");
             cv.put(MediaStore.Downloads.IS_PENDING, 1);
             Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
-            if (uri == null) throw new Exception("保存失败");
-            try (OutputStream os = getContentResolver().openOutputStream(uri)) {
-                if (os == null) throw new Exception("保存失败");
-                os.write(bytes);
+            if (uri == null) throw new Exception("保存失败（建不了文件）");
+            try (OutputStream os = getContentResolver().openOutputStream(uri);
+                 InputStream is = new FileInputStream(src)) {
+                if (os == null) throw new Exception("保存失败（写不进去）");
+                copyWithProgress(is, os, src.length(), cb);
+            } catch (Exception e) {
+                try { getContentResolver().delete(uri, null, null); } catch (Exception ignored) {}
+                throw e;
             }
             cv.clear(); cv.put(MediaStore.Downloads.IS_PENDING, 0);
             getContentResolver().update(uri, cv, null, null);
@@ -891,7 +1168,10 @@ public class MainActivity extends Activity {
             File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Yousj音乐转换器");
             if (!dir.exists()) dir.mkdirs();
             File f = new File(dir, name);
-            try (FileOutputStream fos = new FileOutputStream(f)) { fos.write(bytes); }
+            try (InputStream is = new FileInputStream(src);
+                 OutputStream os = new FileOutputStream(f)) {
+                copyWithProgress(is, os, src.length(), cb);
+            }
             return Uri.fromFile(f);
         }
     }
@@ -906,6 +1186,21 @@ public class MainActivity extends Activity {
                 if (limit > 0 && bos.size() >= limit) break;
             }
             return bos.toByteArray();
+        }
+    }
+
+    InputStream openUri(Uri uri) throws Exception {
+        InputStream in = "file".equals(uri.getScheme())
+            ? new FileInputStream(new File(uri.getPath()))
+            : getContentResolver().openInputStream(uri);
+        if (in == null) throw new Exception("读不到文件");
+        return in;
+    }
+    static void copyFile(File src, File dst) throws Exception {
+        try (InputStream is = new FileInputStream(src);
+             OutputStream os = new BufferedOutputStream(new FileOutputStream(dst), 262144)) {
+            byte[] buf = new byte[262144]; int n;
+            while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
         }
     }
 
@@ -1065,7 +1360,7 @@ public class MainActivity extends Activity {
         TextView h = tv("AI 人声分轨", 22, INK, true);
         h.setIncludeFontPadding(false);
         stemsBox.addView(h, marginTop(16));
-        TextView d = tv("选一首歌，云端 AI 分出原曲 / 人声 / 鼓点 / 贝斯 / 伴奏乐器 / 纯伴奏。NCM 会先解密，再分轨。4 分钟歌约 25–30 分钟，结果手动逐条保存。", 13, MUTED, false);
+        TextView d = tv("可多选排队：点选多首加入队列，一次开始逐首分轨。云端 AI 分出原曲 / 人声 / 鼓点 / 贝斯 / 伴奏乐器 / 纯伴奏。NCM 会先解密，再分轨。4 分钟歌约 25–30 分钟/首，结果手动逐条保存。", 13, MUTED, false);
         d.setLineSpacing(dp(3), 1f); d.setPadding(0, dp(7), 0, 0);
         stemsBox.addView(d);
 
@@ -1073,10 +1368,10 @@ public class MainActivity extends Activity {
         stemsSongBox = new LinearLayout(this);
         stemsSongBox.setOrientation(LinearLayout.VERTICAL);
         stemsBox.addView(stemsSongBox, marginTop(8));
-        stemsSelTv = tv("还没选歌，点上面一首，或手动选文件", 13.5f, AMBER, false);
+        stemsSelTv = tv("还没选歌，点上面多选加入队列，或手动选文件（可多选）", 13.5f, AMBER, false);
         stemsSelTv.setPadding(0, dp(10), 0, 0);
         stemsBox.addView(stemsSelTv);
-        Button pick = bigButton("＋  用系统文件管理器选择要分轨的歌曲", CARD2, INK);
+        Button pick = bigButton("＋  用系统文件管理器多选要分轨的歌曲", CARD2, INK);
         pick.setOnClickListener(v -> pickFiles(true));
         stemsBox.addView(pick, marginTop(10));
         Button scan2 = bigButton("扫描网易云目录找 NCM", CARD, MUTED);
@@ -1099,13 +1394,13 @@ public class MainActivity extends Activity {
             enhBtn.setBackground(bg(stemsEnhance ? CARD2 : CARD, 13, stemsEnhance ? AMBER : LINE, 1));
             enhBtn.setTextColor(stemsEnhance ? AMBER : INK);
         };
-        enhBtn.setOnClickListener(v -> { if (!stemsRunning) { stemsEnhance = !stemsEnhance; refreshEnh.run(); } });
+        enhBtn.setOnClickListener(v -> { if (stemsRunning) toast("正在分轨，分轨完再改增强"); else { stemsEnhance = !stemsEnhance; refreshEnh.run(); } });
         refreshEnh.run();
         stemsBox.addView(enhBtn, marginTop(12));
 
         stemsOutDirTv = tv("保存到：" + outDirDisplay(), 12.5f, MUTED, false);
         stemsBox.addView(stemsOutDirTv, marginTop(14));
-        stemsStartBtn = bigButton("开始 AI 分轨", AMBER, BG);
+        stemsStartBtn = bigButton("开始 AI 分轨（队列逐首）", AMBER, BG);
         stemsStartBtn.setOnClickListener(v -> startStems());
         stemsBox.addView(stemsStartBtn, marginTop(16));
 
@@ -1116,7 +1411,13 @@ public class MainActivity extends Activity {
 
         stemsStatusTv = tv("", 13, MUTED, false);
         stemsStatusTv.setLineSpacing(dp(3), 1f);
+        stemsStatusTv.setOnClickListener(v -> {
+            CharSequence cur = stemsStatusTv.getText();
+            if (cur != null && cur.length() > 24) showErrorDialog("分轨状态全文", cur.toString());
+        });
         stemsBox.addView(stemsStatusTv, marginTop(10));
+        stemsElapsedTv = tv("", 14, AMBER, true);
+        stemsBox.addView(stemsElapsedTv, marginTop(6));
 
         stemsSaveAllBtn = bigButton("全部保存到输出目录", CARD2, AMBER);
         stemsSaveAllBtn.setVisibility(View.GONE);
@@ -1130,22 +1431,40 @@ public class MainActivity extends Activity {
         root.addView(stemsBox);
     }
 
+    void refreshStemsSelText() {
+        if (stemsSelTv == null) return;
+        if (stemsQueue.isEmpty()) {
+            stemsSelTv.setText("还没选歌，点上面多选加入队列，或手动选文件（可多选）");
+        } else {
+            StringBuilder sb = new StringBuilder("分轨队列 " + stemsQueue.size() + " 首：");
+            for (int i = 0; i < stemsQueue.size(); i++) {
+                if (i > 0) sb.append("、");
+                Job q = stemsQueue.get(i);
+                sb.append(q.title != null ? q.title : q.name);
+            }
+            stemsSelTv.setText(sb.toString());
+        }
+        refreshStemsSongListMarksOnly();
+    }
+    void refreshStemsSongListMarksOnly() { /* 列表重绘由 refreshStemsSongList 负责，避免递归 */ }
+
     void refreshStemsSongList() {
         if (stemsSongBox == null) return;
         stemsSongBox.removeAllViews();
         if (jobs.isEmpty()) {
-            TextView e = tv("还没有歌。先扫描网易云目录，或手动选一首。", 13, MUTED, false);
+            TextView e = tv("还没有歌。先扫描网易云目录，或手动多选。", 13, MUTED, false);
             stemsSongBox.addView(e);
             return;
         }
         for (Job j : jobs) {
             final Job job = j;
-            boolean sel = stemsSelected == j;
+            int qi = stemsQueue.indexOf(j);
+            boolean sel = qi >= 0;
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setBackground(bg(sel ? CARD2 : CARD, 13, sel ? AMBER : LINE, 1));
-            row.setPadding(dp(14), dp(11), dp(14), dp(11));
+            row.setPadding(dp(14), dp(11), dp(10), dp(11));
             LinearLayout texts = new LinearLayout(this);
             texts.setOrientation(LinearLayout.VERTICAL);
             TextView t = tv(j.title != null ? j.title : j.name, 14, INK, sel);
@@ -1154,9 +1473,19 @@ public class MainActivity extends Activity {
             sub2.setMaxLines(1); sub2.setEllipsize(android.text.TextUtils.TruncateAt.END);
             texts.addView(t); texts.addView(sub2);
             row.addView(texts, new LinearLayout.LayoutParams(0, -2, 1f));
-            TextView mark = tv(sel ? "已选" : "选这首", 12.5f, sel ? AMBER : MUTED, sel);
+            TextView mark = tv(sel ? "队列第" + (qi + 1) + "首" : "点选加入", 12.5f, sel ? AMBER : MUTED, sel);
             row.addView(mark);
-            row.setOnClickListener(v -> selectForStems(job));
+            Button rm = new Button(this);
+            rm.setText("✕"); rm.setTextSize(14); rm.setAllCaps(false);
+            rm.setTextColor(RED); rm.setTypeface(Typeface.DEFAULT_BOLD);
+            rm.setBackground(bg(CARD2, 10, LINE, 1));
+            rm.setMinWidth(0); rm.setMinimumWidth(0); rm.setPadding(0, 0, 0, 0);
+            rm.setContentDescription("移除这个文件");
+            rm.setOnClickListener(v -> removeJob(job));
+            LinearLayout.LayoutParams rmLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+            rmLp.leftMargin = dp(8);
+            row.addView(rm, rmLp);
+            row.setOnClickListener(v -> toggleStems(job));
             stemsSongBox.addView(row, marginTop(stemsSongBox.getChildCount() > 0 ? 8 : 0));
         }
     }
@@ -1165,11 +1494,15 @@ public class MainActivity extends Activity {
         TextView h = tv("音乐播放器", 22, INK, true);
         h.setIncludeFontPadding(false);
         root.addView(h, marginTop(16));
-        TextView d = tv("NCM 可直接播放（不用先转换），也播 MP4 / MP3 / FLAC / WAV / M4A。可暂停、单曲循环、列表循环，播放列表关掉 App 再打开还在，每首可去掉。", 13, MUTED, false);
+        TextView d = tv("本地版：NCM 可直接播放（不用先转换），也播 MP4 / MP3 / FLAC / WAV / M4A，播放列表关掉 App 再打开还在。在线版：搜歌、歌手、专辑、歌单在线听，本地和在线同一个队列，歌词有云端版和模型识别版。", 13, MUTED, false);
         d.setLineSpacing(dp(3), 1f); d.setPadding(0, dp(7), 0, 0);
         root.addView(d);
         Button open = bigButton("打开播放器", AMBER, BG);
-        open.setOnClickListener(v -> startActivity(new Intent(this, PlayerActivity.class)));
+        open.setOnClickListener(v -> {
+            btnBusy(open, "打开中…");
+            open.postDelayed(() -> btnReady(open, "打开播放器"), 1200);
+            startActivity(new Intent(this, PlayerActivity.class));
+        });
         root.addView(open, marginTop(14));
         root.addView(sectionLabel("已转换的歌 / 扫描到的 NCM"), marginTop(16));
         playerListBox = new LinearLayout(this);
@@ -1194,11 +1527,14 @@ public class MainActivity extends Activity {
                 : (j.title != null ? j.title : j.name) + (isNcmJob && j.state != 2 ? "（NCM 直接播）" : ""), 14, INK, false);
             t.setMaxLines(1); t.setEllipsize(android.text.TextUtils.TruncateAt.END);
             row.addView(t, new LinearLayout.LayoutParams(0, -2, 1f));
-            row.addView(tv("播放", 12.5f, AMBER, true));
+            TextView playTv = tv("播放", 12.5f, AMBER, true);
+            row.addView(playTv);
             row.setOnClickListener(v -> {
-                if (job.outUri != null) openOut(job);
-                else if (job.name.toLowerCase(Locale.ROOT).endsWith(".ncm")) playJobDirect(job);
-                else toast("先在 NCM 页点保存，再播放");
+                if (job.outUri != null || job.name.toLowerCase(Locale.ROOT).endsWith(".ncm")) {
+                    playTv.setText("打开中…");
+                    row.setBackground(bg(Color.parseColor("#26200f"), 13, AMBER, 1));
+                    if (job.outUri != null) openOut(job); else playJobDirect(job);
+                } else toast("先在 NCM 页点保存，再播放");
             });
             playerListBox.addView(row, marginTop(shown > 0 ? 8 : 0));
             shown++;
@@ -1206,23 +1542,78 @@ public class MainActivity extends Activity {
         if (shown == 0) playerListBox.addView(tv("还没有歌。NCM 页扫描到的 .ncm 会出现在这里点开直接播，或点上面打开播放器选文件。", 13, MUTED, false));
     }
 
+    void toggleStems(Job j) {
+        if (stemsRunning) { toast("正在分轨，队列不能改"); return; }
+        if (j.badReason != null) { showBadDialog(j, "不能分轨，建议删除后重新下载"); return; }
+        if (stemsQueue.contains(j)) stemsQueue.remove(j); else stemsQueue.add(j);
+        refreshStemsSelText(); refreshStemsSongList();
+    }
     void selectForStems(Job j) {
-        stemsSelected = j;
-        if (stemsSelTv != null)
-            stemsSelTv.setText("已选：" + (j.title != null ? j.title : j.name)
-                + (j.name.toLowerCase(Locale.ROOT).endsWith(".ncm") ? "（NCM，分轨前先解密）" : ""));
+        if (!stemsQueue.contains(j)) stemsQueue.add(j);
+        refreshStemsSelText();
         showPage(1);
     }
 
     String stemsFmtName() { return STEM_FMTS[Math.max(0, Math.min(stemsFormat, STEM_FMTS.length - 1))]; }
 
+    static String fmtDur(long sec) {
+        if (sec < 0) sec = 0;
+        return (sec / 60) + " 分 " + (sec % 60) + " 秒";
+    }
+    // 用服务器时间算用时：server_now + 本地单调流逝，手机改时间不影响
+    String stemsElapsedText(JSONObject j) {
+        if (j == null) return "";
+        long serverNow = j.optLong("server_now", 0);
+        if (serverNow > 0 && stemsJobFetchedAtMs > 0)
+            serverNow += (System.currentTimeMillis() - stemsJobFetchedAtMs) / 1000;
+        else serverNow = System.currentTimeMillis() / 1000;
+        String st = j.optString("status", "");
+        long queuedAt = j.optLong("queued_at", j.optLong("created_at", serverNow));
+        long startedAt = j.optLong("started_at", 0);
+        long queueSec = j.optLong("queue_seconds", -1);
+        boolean cache = j.optBoolean("cache_hit", false);
+        if ("queued".equals(st)) return "排队中已等 " + fmtDur(serverNow - queuedAt);
+        if ("running".equals(st)) {
+            String t = "分轨中已用 " + fmtDur(serverNow - (startedAt > 0 ? startedAt : queuedAt));
+            if (queueSec >= 5) t += "（排队等了 " + fmtDur(queueSec) + "）";
+            if (cache) t += " · 命中缓存";
+            return t;
+        }
+        if ("done".equals(st) || "error".equals(st)) {
+            long total = j.has("duration_seconds") && !j.isNull("duration_seconds")
+                ? j.optLong("duration_seconds") : j.optLong("total_seconds", 0);
+            String t = "本次分轨用时 " + fmtDur(total);
+            if (queueSec >= 5) t += "（含排队 " + fmtDur(queueSec)
+                + "，实际计算 " + fmtDur(j.optLong("run_seconds", 0)) + "）";
+            if (cache) t += " · 命中缓存";
+            return t;
+        }
+        return "";
+    }
+    void startStemsTicker() {
+        if (stemsTickerOn || stemsElapsedTv == null) return;
+        stemsTickerOn = true;
+        stemsElapsedTv.post(new Runnable() {
+            @Override public void run() {
+                if (!stemsRunning) { stemsTickerOn = false; return; }
+                if (stemsLastJob != null) stemsElapsedTv.setText(stemsElapsedText(stemsLastJob));
+                stemsElapsedTv.postDelayed(this, 1000);
+            }
+        });
+    }
     void startStems() {
-        if (stemsRunning) return;
-        Job sel = stemsSelected;
-        if (sel == null && !jobs.isEmpty()) sel = jobs.get(0);
-        if (sel == null) { toast("先选一首歌"); return; }
-        if (sel.size > 80L * 1024 * 1024) { toast("文件超过 80MB，分轨上限 80MB"); return; }
-        stemsSelected = sel;
+        if (stemsRunning) { toast("正在分轨，稍等一下"); return; }
+        List<Job> queue = new ArrayList<>();
+        int skipped = 0;
+        for (Job q : stemsQueue) {
+            if (q.badReason != null || q.size > 80L * 1024 * 1024) skipped++;
+            else queue.add(q);
+        }
+        if (queue.isEmpty()) {
+            toast(stemsQueue.isEmpty() ? "先点选歌加入分轨队列（可多选）"
+                : "队列里的歌都不能分轨（已损坏或超过 80MB 上限）");
+            return;
+        }
         stemsRunning = true;
         stemsStartBtn.setEnabled(false);
         stemsStartBtn.setText("分轨中…（可以切后台，别杀 App）");
@@ -1231,72 +1622,102 @@ public class MainActivity extends Activity {
         stemsSaveAllBtn.setVisibility(View.GONE);
         stemsResultsBox.removeAllViews();
         stemFiles.clear();
-        final Job job = sel;
+        stemsLastJob = null;
+        if (stemsElapsedTv != null) stemsElapsedTv.setText("");
         final String fmt = stemsFmtName();
+        final int skipF = skipped;
         exec.execute(() -> {
-            File decryptedTmp = null;
-            try {
-                Map<String, String> fields = new LinkedHashMap<>();
-                fields.put("format", fmt);
-                fields.put("enhance", stemsEnhance ? "1" : "0");
-                fields.put("quality", stemsQuality == 1 ? "max" : "standard");
-                String jid;
-                if (job.name.toLowerCase(Locale.ROOT).endsWith(".ncm")) {
-                    runOnUiThread(() -> {
-                        stemsProgress.setProgress(4);
-                        stemsStatusTv.setText("第 1 步：NCM 解密中（手机本地）…");
+            int okCount = 0;
+            StringBuilder failNote = new StringBuilder();
+            for (int qi = 0; qi < queue.size(); qi++) {
+                Job job = queue.get(qi);
+                final int qn = qi + 1, qTotal = queue.size();
+                final String songName = job.title != null ? job.title : job.name;
+                File decryptedTmp = null;
+                try {
+                    Map<String, String> fields = new LinkedHashMap<>();
+                    fields.put("format", fmt);
+                    fields.put("enhance", stemsEnhance ? "1" : "0");
+                    fields.put("quality", stemsQuality == 1 ? "max" : "standard");
+                    String jid;
+                    if (job.name.toLowerCase(Locale.ROOT).endsWith(".ncm")) {
+                        runOnUiThread(() -> {
+                            stemsProgress.setProgress(4);
+                            stemsStatusTv.setText("队列第 " + qn + "/" + qTotal + " 首「" + songName + "」：NCM 解密中（手机本地）…");
+                        });
+                        decryptedTmp = new File(getCacheDir(), "stems_in_" + System.nanoTime() + ".bin");
+                        Ncm.Result r;
+                        try (InputStream in = openUri(job.uri)) {
+                            r = Ncm.decryptStreamToFile(in, decryptedTmp);
+                        }
+                        String title = r.meta != null && r.meta.title != null ? r.meta.title : stripExt(job.name);
+                        String artist = r.meta != null ? r.meta.artist : job.artist;
+                        if (r.meta != null) { job.title = title; job.artist = artist; job.album = r.meta.album; job.cover = r.meta.cover; }
+                        String base = safeName(artist != null && !artist.isEmpty() ? artist + " - " + title : title);
+                        runOnUiThread(() -> {
+                            stemsProgress.setProgress(10);
+                            stemsStatusTv.setText("队列第 " + qn + "/" + qTotal + " 首「" + songName + "」：解密完成，上传并 AI 分轨中…");
+                            refreshRow(job);
+                        });
+                        jid = uploadJobFile("/stems", decryptedTmp, base + "." + r.format, fields);
+                    } else {
+                        runOnUiThread(() -> stemsStatusTv.setText("队列第 " + qn + "/" + qTotal + " 首「" + songName + "」：上传中，AI 分轨…"));
+                        jid = uploadJob("/stems", job.uri, job.name, fields);
+                    }
+                    runOnUiThread(this::startStemsTicker);
+                    JSONObject done = pollJobJson(jid, j -> {
+                        stemsLastJob = j; stemsJobFetchedAtMs = System.currentTimeMillis();
+                        runOnUiThread(() -> {
+                            int pct = j.optInt("progress");
+                            stemsProgress.setProgress(Math.max(10, pct));
+                            stemsStatusTv.setText("队列第 " + qn + "/" + qTotal + " 首「" + songName + "」："
+                                + j.optString("message", "处理中") + "（" + pct + "%）");
+                            stemsElapsedTv.setText(stemsElapsedText(j));
+                        });
                     });
-                    byte[] data = readAll(job.uri, -1);
-                    Ncm.Result r = Ncm.decrypt(data);
-                    String title = r.meta != null && r.meta.title != null ? r.meta.title : stripExt(job.name);
-                    String artist = r.meta != null ? r.meta.artist : job.artist;
-                    if (r.meta != null) { job.title = title; job.artist = artist; job.album = r.meta.album; job.cover = r.meta.cover; }
-                    String base = safeName(artist != null && !artist.isEmpty() ? artist + " - " + title : title);
-                    decryptedTmp = writeTemp(r.audio, "." + r.format);
+                    JSONArray files = done.optJSONArray("files");
+                    if (files == null || files.length() == 0) throw new Exception("分轨没有产出文件，换首歌再试");
+                    List<StemFile> list = new ArrayList<>();
+                    for (int i = 0; i < files.length(); i++) {
+                        JSONObject f = files.getJSONObject(i);
+                        StemFile sf = new StemFile();
+                        sf.jobId = jid;
+                        sf.name = f.optString("name");
+                        sf.label = (qTotal > 1 ? "第" + qn + "首 " : "") + f.optString("label", sf.name);
+                        sf.size = f.optLong("size");
+                        list.add(sf);
+                    }
+                    okCount++;
                     runOnUiThread(() -> {
-                        stemsProgress.setProgress(10);
-                        stemsStatusTv.setText("NCM 解密完成，第 2 步：上传并 AI 分轨中…");
-                        refreshRow(job);
+                        stemFiles.addAll(list);
+                        for (StemFile sf : list) stemsResultsBox.addView(buildStemRow(sf), marginTop(10));
+                        btnReady(stemsSaveAllBtn, "全部保存到输出目录");
+                        stemsSaveAllBtn.setVisibility(View.VISIBLE);
                     });
-                    jid = uploadJobFile("/stems", decryptedTmp, base + "." + r.format, fields);
-                } else {
-                    runOnUiThread(() -> stemsStatusTv.setText("上传中，第 2 步：AI 分轨…"));
-                    jid = uploadJob("/stems", job.uri, job.name, fields);
+                } catch (OutOfMemoryError e) {
+                    System.gc();
+                    failNote.append("「").append(songName).append("」内存不足；");
+                } catch (Exception e) {
+                    String em = e.getMessage();
+                    failNote.append("「").append(songName).append("」")
+                        .append(em == null ? "网络或服务器问题" : em).append("；");
+                } finally {
+                    if (decryptedTmp != null) decryptedTmp.delete();
                 }
-                JSONObject done = pollJob(jid, (pct, msg) -> runOnUiThread(() -> {
-                    stemsProgress.setProgress(Math.max(10, pct));
-                    stemsStatusTv.setText(msg + "（" + pct + "%）");
-                }));
-                JSONArray files = done.optJSONArray("files");
-                if (files == null || files.length() == 0) throw new Exception("分轨没有产出文件，换首歌再试");
-                List<StemFile> list = new ArrayList<>();
-                for (int i = 0; i < files.length(); i++) {
-                    JSONObject f = files.getJSONObject(i);
-                    StemFile sf = new StemFile();
-                    sf.jobId = jid;
-                    sf.name = f.optString("name");
-                    sf.label = f.optString("label", sf.name);
-                    sf.size = f.optLong("size");
-                    list.add(sf);
-                }
-                runOnUiThread(() -> {
-                    stemFiles.addAll(list);
-                    for (StemFile sf : list) stemsResultsBox.addView(buildStemRow(sf), marginTop(10));
-                    stemsStatusTv.setText("分轨完成，共 " + list.size() + " 条（含原曲）。点「保存」逐条存到输出目录，或点行播放。结果云端保留约 2 小时。");
-                    stemsSaveAllBtn.setVisibility(View.VISIBLE);
-                });
-            } catch (Exception e) {
-                final String em = e.getMessage();
-                runOnUiThread(() -> stemsStatusTv.setText(em == null ? "分轨没成功：网络或服务器问题，稍后再试" : em));
-            } finally {
-                if (decryptedTmp != null) decryptedTmp.delete();
-                stemsRunning = false;
-                runOnUiThread(() -> {
-                    stemsStartBtn.setEnabled(true);
-                    stemsStartBtn.setText("开始 AI 分轨");
-                    stemsProgress.setVisibility(View.GONE);
-                });
             }
+            final int okF = okCount;
+            stemsRunning = false;
+            runOnUiThread(() -> {
+                stemsStartBtn.setEnabled(true);
+                stemsStartBtn.setText("开始 AI 分轨（队列逐首）");
+                stemsProgress.setVisibility(View.GONE);
+                String msg = "分轨队列完成 " + okF + "/" + queue.size() + " 首，共 " + stemFiles.size()
+                    + " 条（含原曲）。点「保存」逐条存，或全部保存。结果云端保留 24 小时。";
+                if (skipF > 0) msg += "跳过 " + skipF + " 首（已损坏或超 80MB）。";
+                if (failNote.length() > 0) msg += "失败：" + failNote;
+                stemsStatusTv.setText(msg);
+                toast("分轨完成 " + okF + "/" + queue.size() + " 首");
+            });
         });
     }
 
@@ -1311,6 +1732,13 @@ public class MainActivity extends Activity {
         TextView t = tv(sf.name, 13.5f, INK, true);
         t.setMaxLines(2); t.setEllipsize(android.text.TextUtils.TruncateAt.END);
         sf.stateTv = tv(sf.label + (sf.size > 0 ? " · " + humanSize(sf.size) : "") + " · 点行播放", 12.5f, MUTED, false);
+        sf.stateTv.setLineSpacing(dp(2), 1f);
+        sf.stateTv.setOnClickListener(v -> {
+            CharSequence cur = sf.stateTv.getText();
+            if (cur != null && cur.toString().contains("失败"))
+                showErrorDialog("报错全文", sf.name + "\n" + cur);
+            else playStem(sf);
+        });
         texts.addView(t); texts.addView(sf.stateTv);
         row.addView(texts, new LinearLayout.LayoutParams(0, -2, 1f));
         sf.saveBtn = new Button(this);
@@ -1319,125 +1747,190 @@ public class MainActivity extends Activity {
         sf.saveBtn.setTextColor(BG); sf.saveBtn.setTypeface(Typeface.DEFAULT_BOLD);
         sf.saveBtn.setBackground(bg(AMBER, 12, 0, 0));
         sf.saveBtn.setOnClickListener(v -> saveStem(sf));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(56), dp(36));
+        sf.saveBtn.setMinWidth(dp(56)); sf.saveBtn.setPadding(dp(10), 0, dp(10), 0);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(36));
         lp.leftMargin = dp(10);
         row.addView(sf.saveBtn, lp);
         row.setOnClickListener(v -> playStem(sf));
         return row;
     }
 
-    File ensureStemTmp(StemFile sf) throws Exception {
-        if (sf.tmp != null && sf.tmp.exists()) return sf.tmp;
-        sf.tmp = downloadJobFile(sf.jobId, sf.name);
-        return sf.tmp;
+    File ensureStemTmp(StemFile sf, BytesCb cb) throws Exception {
+        if (sf.tmp != null && sf.tmp.exists() && sf.tmp.length() > 0
+                && AudioCheck.checkFile(sf.tmp).ok) return sf.tmp;
+        // 下载后验证，坏了自动重新下载一次
+        for (int attempt = 0; attempt < 2; attempt++) {
+            sf.tmp = downloadJobFile(sf.jobId, sf.name, cb);
+            AudioCheck.Result post = AudioCheck.checkFile(sf.tmp);
+            if (post.ok) return sf.tmp;
+            sf.tmp.delete(); sf.tmp = null;
+            if (attempt == 1)
+                throw new Exception("分轨成品验证没通过，已删掉坏文件：" + post.reason);
+        }
+        throw new Exception("分轨成品验证没通过");
     }
 
     void saveStem(StemFile sf) {
-        if (sf.saved) return;
-        sf.saveBtn.setEnabled(false);
-        exec.execute(() -> {
+        if (sf.saved) { toast("已经保存好了，点行播放"); return; }
+        if (sf.busy) { toast("正在下载/保存，稍等一下"); return; }
+        sf.busy = true;
+        boolean needDownload = sf.tmp == null || !sf.tmp.exists();
+        btnBusy(sf.saveBtn, needDownload ? "下载中…" : "保存中…");
+        sf.stateTv.setText(needDownload ? "下载中…（从云端取文件）" : "保存中…");
+        sf.stateTv.setTextColor(AMBER);
+        ioExec.execute(() -> {
             try {
-                File tmp = ensureStemTmp(sf);
-                sf.outUri = saveFileToOutput(tmp, sf.name);
+                File tmp = ensureStemTmp(sf, (done, total) -> runOnUiThread(() -> {
+                    String t = progressText("下载中", done, total);
+                    sf.saveBtn.setText(t); sf.stateTv.setText(t);
+                }));
+                runOnUiThread(() -> { sf.saveBtn.setText("保存中…"); sf.stateTv.setText("保存中…"); });
+                sf.outUri = saveFileToOutput(tmp, sf.name, (done, total) -> runOnUiThread(() -> {
+                    String t = progressText("保存中", done, total);
+                    sf.saveBtn.setText(t); sf.stateTv.setText(t);
+                }));
                 sf.saved = true;
                 runOnUiThread(() -> {
+                    sf.busy = false;
                     sf.saveBtn.setVisibility(View.GONE);
                     sf.stateTv.setText("已保存 · 点行播放");
-                    toast("已保存 " + sf.name);
+                    sf.stateTv.setTextColor(MUTED);
+                    toast("已保存 " + sf.name + " 到 " + outDirDisplay());
                 });
             } catch (Exception e) {
-                runOnUiThread(() -> { sf.saveBtn.setEnabled(true); toast("保存失败：" + e.getMessage()); });
+                runOnUiThread(() -> {
+                    sf.busy = false;
+                    sf.stateTv.setText("保存失败：" + errMsg(e) + " · 点重试");
+                    sf.stateTv.setTextColor(RED);
+                    btnReady(sf.saveBtn, "重试保存");
+                    toast("保存失败：" + errMsg(e) + "，点「重试保存」再试");
+                });
             }
         });
     }
 
     void saveAllStems() {
+        if (stemsSaveAllRunning) { toast("正在全部保存，稍等一下"); return; }
         List<StemFile> todo = new ArrayList<>();
-        for (StemFile sf : stemFiles) if (!sf.saved) todo.add(sf);
+        for (StemFile sf : stemFiles) if (!sf.saved && !sf.busy) todo.add(sf);
         if (todo.isEmpty()) { toast("没有待保存的"); return; }
-        stemsSaveAllBtn.setEnabled(false);
-        exec.execute(() -> {
-            int ok = 0;
-            for (StemFile sf : todo) {
+        stemsSaveAllRunning = true;
+        btnBusy(stemsSaveAllBtn, "保存中 0/" + todo.size());
+        stemsStatusTv.setText("正在下载并保存 " + todo.size() + " 条到 " + outDirDisplay() + "…");
+        ioExec.execute(() -> {
+            int ok = 0; String firstErr = null;
+            for (int i = 0; i < todo.size(); i++) {
+                StemFile sf = todo.get(i);
+                final int idx = i;
+                sf.busy = true;
+                runOnUiThread(() -> {
+                    btnBusy(sf.saveBtn, "下载中…");
+                    sf.stateTv.setText("下载中…"); sf.stateTv.setTextColor(AMBER);
+                    stemsSaveAllBtn.setText("保存中 " + idx + "/" + todo.size());
+                });
                 try {
-                    File tmp = ensureStemTmp(sf);
-                    sf.outUri = saveFileToOutput(tmp, sf.name);
+                    File tmp = ensureStemTmp(sf, (done, total) -> runOnUiThread(() -> {
+                        String t = progressText("下载中", done, total);
+                        sf.saveBtn.setText(t); sf.stateTv.setText(t);
+                        stemsSaveAllBtn.setText("保存中 " + idx + "/" + todo.size()
+                            + (total > 0 ? " · " + Math.min(100, done * 100 / total) + "%" : ""));
+                    }));
+                    sf.outUri = saveFileToOutput(tmp, sf.name, (done, total) -> runOnUiThread(() -> {
+                        String t = progressText("保存中", done, total);
+                        sf.saveBtn.setText(t); sf.stateTv.setText(t);
+                    }));
                     sf.saved = true; ok++;
                     runOnUiThread(() -> {
                         sf.saveBtn.setVisibility(View.GONE);
                         sf.stateTv.setText("已保存 · 点行播放");
+                        sf.stateTv.setTextColor(MUTED);
                     });
-                } catch (Exception ignored) {}
+                } catch (Exception e) {
+                    if (firstErr == null) firstErr = errMsg(e);
+                    runOnUiThread(() -> {
+                        sf.stateTv.setText("保存失败：" + errMsg(e) + " · 点重试");
+                        sf.stateTv.setTextColor(RED);
+                        btnReady(sf.saveBtn, "重试保存");
+                    });
+                }
+                sf.busy = false;
+                final int okNow = ok;
+                runOnUiThread(() -> stemsSaveAllBtn.setText("保存中 " + okNow + "/" + todo.size()));
             }
-            final int okF = ok;
+            final int okF = ok; final String errF = firstErr;
             runOnUiThread(() -> {
-                stemsSaveAllBtn.setEnabled(true);
-                stemsStatusTv.setText("已保存 " + okF + "/" + todo.size() + " 到 " + outDirDisplay());
+                stemsSaveAllRunning = false;
+                boolean allDone = okF == todo.size();
+                btnReady(stemsSaveAllBtn, allDone ? "全部已保存" : "全部保存到输出目录");
+                if (allDone) stemsSaveAllBtn.setEnabled(false);
+                stemsStatusTv.setText("已保存 " + okF + "/" + todo.size() + " 到 " + outDirDisplay()
+                    + (errF == null ? "" : "，失败原因：" + errF + "（失败行可点重试）"));
+                toast(allDone ? "分轨全部保存好了（" + okF + " 条）"
+                    : "保存了 " + okF + "/" + todo.size() + "，失败的点行上「重试保存」");
             });
         });
     }
 
     void playStem(StemFile sf) {
-        exec.execute(() -> {
+        if (sf.busy) { toast("正在下载/保存这条，稍等一下"); return; }
+        if (sf.outUri != null || (sf.tmp != null && sf.tmp.exists())) {
+            sf.stateTv.setText("打开播放器…");
+            Uri uri = sf.outUri != null ? sf.outUri : Uri.fromFile(sf.tmp);
+            Intent it = new Intent(this, PlayerActivity.class);
+            it.setData(uri);
+            it.putExtra("title", sf.name);
+            it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(it);
+            return;
+        }
+        // 还没下载到本地：点击瞬间先出下载状态，进度实时刷，失败行上标原因可点行重试
+        sf.busy = true;
+        btnBusy(sf.saveBtn, "下载中…");
+        sf.stateTv.setText("下载中…（从云端取文件，好了自动打开播放器）");
+        sf.stateTv.setTextColor(AMBER);
+        ioExec.execute(() -> {
             try {
-                Uri uri = sf.outUri;
-                if (uri == null) uri = Uri.fromFile(ensureStemTmp(sf));
-                final Uri playUri = uri;
+                File tmp = ensureStemTmp(sf, (done, total) -> runOnUiThread(() -> {
+                    String t = progressText("下载中", done, total);
+                    sf.saveBtn.setText(t); sf.stateTv.setText(t + " · 好了自动播放");
+                }));
                 runOnUiThread(() -> {
+                    sf.busy = false;
+                    btnReady(sf.saveBtn, "保存");
+                    sf.stateTv.setText("下载好了 · 打开播放器…");
+                    sf.stateTv.setTextColor(MUTED);
                     Intent it = new Intent(this, PlayerActivity.class);
-                    it.setData(playUri);
+                    it.setData(Uri.fromFile(tmp));
                     it.putExtra("title", sf.name);
                     it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                     startActivity(it);
                 });
             } catch (Exception e) {
-                runOnUiThread(() -> toast("下载失败：" + e.getMessage()));
+                runOnUiThread(() -> {
+                    sf.busy = false;
+                    btnReady(sf.saveBtn, "保存");
+                    sf.stateTv.setText("下载失败：" + errMsg(e) + " · 点行重试");
+                    sf.stateTv.setTextColor(RED);
+                    toast("下载失败：" + errMsg(e) + "，点这行重试");
+                });
             }
         });
     }
 
-    Uri saveFileToOutput(File tmp, String name) throws Exception {
+    Uri saveFileToOutput(File tmp, String name, BytesCb cb) throws Exception {
         String savedTree = getSharedPreferences("ncm", MODE_PRIVATE).getString("out_tree_uri", null);
-        if (savedTree != null) {
-            Uri tree = Uri.parse(savedTree);
-            String rootId = DocumentsContract.getTreeDocumentId(tree);
-            Uri rootDoc = DocumentsContract.buildDocumentUriUsingTree(tree, rootId);
-            Uri created = DocumentsContract.createDocument(getContentResolver(), rootDoc, mimeOf(name), name);
-            if (created == null) throw new Exception("在输出目录建不了文件");
-            try (OutputStream os = getContentResolver().openOutputStream(created);
-                 InputStream is = new FileInputStream(tmp)) {
-                if (os == null) throw new Exception("写不进输出目录");
-                byte[] buf = new byte[65536]; int n;
-                while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
-            }
-            return created;
+        Uri uri = savedTree != null ? saveFileToTree(Uri.parse(savedTree), name, tmp, cb)
+            : saveFileToDownloads(name, tmp, cb);
+        // 保存后回读验证（分轨保存走这里），坏了删掉坏副本报错
+        AudioCheck.Result post = AudioCheck.checkUri(this, uri, name);
+        if (!post.ok) {
+            try {
+                if ("file".equals(uri.getScheme())) new File(uri.getPath()).delete();
+                else getContentResolver().delete(uri, null, null);
+            } catch (Exception ignored) {}
+            throw new Exception("保存后验证没通过，已删掉坏副本：" + post.reason);
         }
-        if (Build.VERSION.SDK_INT >= 29) {
-            ContentValues cv = new ContentValues();
-            cv.put(MediaStore.Downloads.DISPLAY_NAME, name);
-            cv.put(MediaStore.Downloads.MIME_TYPE, mimeOf(name));
-            cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Yousj音乐转换器");
-            cv.put(MediaStore.Downloads.IS_PENDING, 1);
-            Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
-            if (uri == null) throw new Exception("保存失败");
-            try (OutputStream os = getContentResolver().openOutputStream(uri);
-                 InputStream is = new FileInputStream(tmp)) {
-                if (os == null) throw new Exception("保存失败");
-                byte[] buf = new byte[65536]; int n;
-                while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
-            }
-            cv.clear(); cv.put(MediaStore.Downloads.IS_PENDING, 0);
-            getContentResolver().update(uri, cv, null, null);
-            return uri;
-        }
-        File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Yousj音乐转换器");
-        if (!dir.exists()) dir.mkdirs();
-        File f = new File(dir, name);
-        try (OutputStream os = new FileOutputStream(f); InputStream is = new FileInputStream(tmp)) {
-            byte[] buf = new byte[65536]; int n;
-            while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
-        }
-        return Uri.fromFile(f);
+        return uri;
     }
 
     // 云端转换：新格式(MP3/FLAC/MP4/OGG/OPUS/WEBM)或开增强时走后端
@@ -1451,6 +1944,13 @@ public class MainActivity extends Activity {
             fmt = "mp3";
             if (j.fmt != null && !j.fmt.isEmpty()) fmt = j.fmt.toLowerCase(Locale.ROOT);
             else if ("flac".equals(extOf(j.name))) fmt = "flac";
+        }
+        // 云端转换前同样先验源文件，坏文件不上传
+        AudioCheck.Result pre = AudioCheck.checkUri(this, j.uri, j.name);
+        if (!pre.ok) {
+            j.badReason = pre.reason;
+            throw new Exception(AudioCheck.isAv3aMsg(pre.reason)
+                ? pre.reason : "这个文件已损坏：" + pre.reason);
         }
         Map<String, String> fields = new LinkedHashMap<>();
         fields.put("format", fmt);
@@ -1466,7 +1966,17 @@ public class MainActivity extends Activity {
         for (int i = 0; i < files.length(); i++) {
             String n = files.getJSONObject(i).optString("name");
             if (n == null || n.isEmpty() || n.equals("cover.jpg")) continue;
-            File tmp = downloadJobFile(jid, n);
+            File tmp = downloadJobFile(jid, n, (got, total) -> runOnUiThread(() -> {
+                j.msg = progressText("下载结果中", got, total);
+                j.stateTv.setText(j.msg); j.stateTv.setTextColor(AMBER);
+            }));
+            // 云端成品下载后逐个验证，坏的删掉报错（上层自动重试一次）
+            AudioCheck.Result post = AudioCheck.checkFile(tmp, false, j.metaDurationMs);
+            if (!post.ok) {
+                tmp.delete();
+                throw new Exception("云端成品验证没通过（" + n + "）：" + post.reason);
+            }
+            if (post.note != null) j.verifyNote = post.note;
             j.resultFiles.add(tmp); j.resultNames.add(n);
         }
         if (j.resultFiles.isEmpty()) throw new Exception("云端没产出文件");
@@ -1476,6 +1986,7 @@ public class MainActivity extends Activity {
     }
 
     interface ProgressCb { void onProgress(int pct, String msg); }
+    interface JobCb { void onJob(JSONObject j); }
 
     String uploadJob(String endpoint, Uri uri, String name, Map<String, String> fields) throws Exception {
         String boundary = "----yousj" + System.nanoTime();
@@ -1486,6 +1997,7 @@ public class MainActivity extends Activity {
         conn.setDoOutput(true);
         conn.setChunkedStreamingMode(65536);
         conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
+        addAuth(conn);
         try (OutputStream os = conn.getOutputStream()) {
             for (Map.Entry<String, String> e : fields.entrySet()) {
                 os.write(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + e.getKey()
@@ -1522,6 +2034,7 @@ public class MainActivity extends Activity {
         conn.setDoOutput(true);
         conn.setChunkedStreamingMode(65536);
         conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
+        addAuth(conn);
         try (OutputStream os = conn.getOutputStream()) {
             for (Map.Entry<String, String> e : fields.entrySet()) {
                 os.write(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + e.getKey()
@@ -1549,11 +2062,16 @@ public class MainActivity extends Activity {
     }
 
     JSONObject pollJob(String jid, ProgressCb cb) throws Exception {
+        return pollJobJson(jid, cb == null ? null
+            : j -> cb.onProgress(j.optInt("progress"), j.optString("message", "处理中")));
+    }
+    JSONObject pollJobJson(String jid, JobCb cb) throws Exception {
         long start = System.currentTimeMillis();
         int transientFails = 0;
         while (System.currentTimeMillis() - start < 100L * 60 * 1000) {
             try {
                 HttpURLConnection conn = (HttpURLConnection) new URL(API_BASE + "/job/" + jid).openConnection();
+                addAuth(conn);
                 conn.setConnectTimeout(20000);
                 conn.setReadTimeout(30000);
                 int code = conn.getResponseCode();
@@ -1563,33 +2081,41 @@ public class MainActivity extends Activity {
                 JSONObject j = new JSONObject(body);
                 transientFails = 0;
                 String status = j.optString("status");
-                if (cb != null) cb.onProgress(j.optInt("progress"), j.optString("message", "处理中"));
-                if ("done".equals(status)) return j;
+                if (cb != null) cb.onJob(j);
+                if ("done".equals(status)) { notifyJobDone(jid, j.optString("message", "处理完成")); return j; }
                 if ("error".equals(status)) throw new Exception(j.optString("message", "处理失败，换首歌再试"));
             } catch (java.io.IOException e) {
                 // 网络抖动/服务器短暂不可达：重试几次再报人话原因
                 if (++transientFails > 10)
                     throw new Exception("网络连不上服务器（" + e.getMessage() + "），检查网络后重新开始。任务可能还在云端跑，稍等再试。");
-                if (cb != null) cb.onProgress(-1, "网络抖动，正在重连服务器（" + transientFails + "/10）…");
+                if (cb != null) { JSONObject nj = new JSONObject();
+                    try { nj.put("status", "running"); nj.put("progress", -1);
+                        nj.put("message", "网络抖动，正在重连服务器（" + transientFails + "/10）…");
+                    } catch (Exception ignored) {}
+                    cb.onJob(nj); }
             }
             Thread.sleep(3000);
         }
         throw new Exception("等太久了（超过 100 分钟），服务器可能还在处理。稍后再重新开始，或换首短一点的歌。");
     }
 
-    File downloadJobFile(String jid, String name) throws Exception {
+    File downloadJobFile(String jid, String name, BytesCb cb) throws Exception {
         String url = API_BASE + "/download/" + jid + "/" + URLEncoder.encode(name, "UTF-8").replace("+", "%20");
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        addAuth(conn);
         conn.setConnectTimeout(30000);
         conn.setReadTimeout(300000);
         int code = conn.getResponseCode();
         if (code < 200 || code >= 300) throw new Exception("下载失败（" + code + "），结果可能已过期，重新分轨");
+        long total = conn.getContentLengthLong();
         File dir = new File(getCacheDir(), "results");
         if (!dir.exists()) dir.mkdirs();
         File f = new File(dir, System.nanoTime() + "_" + safeName(name));
         try (InputStream is = conn.getInputStream(); OutputStream os = new FileOutputStream(f)) {
-            byte[] buf = new byte[65536]; int n;
-            while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
+            copyWithProgress(is, os, total, cb);
+        } catch (Exception e) {
+            f.delete(); // 半截文件不能留着冒充下载完成
+            throw e;
         }
         return f;
     }
@@ -1604,30 +2130,369 @@ public class MainActivity extends Activity {
         }
     }
 
-    // 检查更新：查 yousj.cc 版本接口，有新版下载 APK 覆盖安装（固定签名）
-    void checkUpdate() {
-        updateBtn.setEnabled(false);
-        updateBtn.setText("检查中…");
-        exec.execute(() -> {
+    // ---------- 统一账号（yousj.cc 主站同一后端，注册一次全产品通用） ----------
+    static final String AUTH_BASE = "https://yousj.cc/auth";
+    SharedPreferences authPrefs() { return getSharedPreferences("auth", MODE_PRIVATE); }
+    String authCookie() { return authPrefs().getString("cookie", ""); }
+    String authEmail() { return authPrefs().getString("email", ""); }
+    void addAuth(HttpURLConnection conn) {
+        String c = authCookie();
+        if (c != null && !c.isEmpty()) conn.setRequestProperty("Cookie", c);
+    }
+    void refreshAccountUi() {
+        if (accountTv == null) return;
+        String email = authEmail();
+        if (email == null || email.isEmpty()) {
+            accountTv.setText("未登录 · 登录后转换/分轨任务重启不丢");
+            accountBtn.setText("登录");
+        } else {
+            accountTv.setText("已登录：" + email);
+            accountBtn.setText("退出");
+        }
+    }
+    void onAccountClick() {
+        if (!authEmail().isEmpty()) {
+            new android.app.AlertDialog.Builder(this)
+                .setTitle("退出登录？")
+                .setMessage("退出后云端任务记录还在账号里，重新登录就能拉回来。")
+                .setPositiveButton("退出", (d, w) -> {
+                    authPrefs().edit().clear().apply();
+                    refreshAccountUi(); toast("已退出登录");
+                })
+                .setNegativeButton("取消", null).show();
+        } else showAuthDialog(false);
+    }
+    EditText authField(String hint, boolean password) {
+        EditText e = new EditText(this);
+        e.setHint(hint); e.setTextColor(INK); e.setHintTextColor(MUTED);
+        e.setTextSize(15f); e.setSingleLine(true);
+        e.setBackground(bg(CARD2, 12, LINE, 1));
+        e.setPadding(dp(14), dp(12), dp(14), dp(12));
+        if (password) e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        return e;
+    }
+    void showAuthDialog(boolean register) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(8), dp(20), dp(4));
+        EditText emailEt = authField("邮箱", false);
+        EditText pwEt = authField(register ? "设置密码（至少6位）" : "密码", true);
+        EditText codeEt = authField("邮箱验证码", false);
+        codeEt.setInputType(InputType.TYPE_CLASS_NUMBER);
+        box.addView(emailEt);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = dp(10);
+        box.addView(pwEt, lp);
+        if (register) {
+            LinearLayout codeRow = new LinearLayout(this);
+            codeRow.setOrientation(LinearLayout.HORIZONTAL);
+            codeRow.setGravity(Gravity.CENTER_VERTICAL);
+            codeRow.addView(codeEt, new LinearLayout.LayoutParams(0, -2, 1f));
+            Button sendBtn = new Button(this);
+            sendBtn.setText("发送验证码"); sendBtn.setTextColor(AMBER);
+            sendBtn.setAllCaps(false); sendBtn.setBackground(bg(CARD2, 999, LINE, 1));
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-2, dp(44));
+            slp.leftMargin = dp(8);
+            codeRow.addView(sendBtn, slp);
+            box.addView(codeRow, lp);
+            sendBtn.setOnClickListener(v -> {
+                String email = emailEt.getText().toString().trim();
+                if (email.isEmpty()) { toast("先填邮箱"); return; }
+                sendBtn.setEnabled(false); sendBtn.setText("发送中…");
+                ioExec.execute(() -> {
+                    try {
+                        authPost("/api/send-code", new JSONObject()
+                            .put("email", email).put("purpose", "register"), null);
+                        runOnUiThread(() -> { toast("验证码已发送，10分钟内有效");
+                            sendBtn.setText("已发送"); });
+                    } catch (Exception e) {
+                        runOnUiThread(() -> { toast(errMsg(e));
+                            sendBtn.setEnabled(true); sendBtn.setText("发送验证码"); });
+                    }
+                });
+            });
+        }
+        TextView tip = tv(register ? "注册的是 yousj.cc 统一账号，网站和其他产品通用"
+            : "用 yousj.cc 统一账号登录，没有账号点「去注册」", 12, MUTED, false);
+        tip.setPadding(0, dp(10), 0, 0);
+        box.addView(tip);
+        android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
+            .setTitle(register ? "注册 Yousj 账号" : "登录 Yousj")
+            .setView(box)
+            .setPositiveButton(register ? "注册并登录" : "登录", null)
+            .setNeutralButton(register ? "去登录" : "去注册", (d, w) -> showAuthDialog(!register))
+            .setNegativeButton("取消", null)
+            .create();
+        dlg.setOnShowListener(d -> dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+            .setOnClickListener(v -> {
+                String email = emailEt.getText().toString().trim();
+                String pw = pwEt.getText().toString();
+                String code = codeEt.getText().toString().trim();
+                if (email.isEmpty() || pw.isEmpty()) { toast("邮箱和密码都要填"); return; }
+                if (register && code.isEmpty()) { toast("先填邮箱验证码"); return; }
+                Button ok = dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE);
+                ok.setEnabled(false); ok.setText("请稍等…");
+                ioExec.execute(() -> {
+                    try {
+                        JSONObject body = new JSONObject().put("email", email).put("password", pw);
+                        if (register) body.put("code", code);
+                        String[] cookieOut = new String[1];
+                        authPost(register ? "/api/register" : "/api/login", body, cookieOut);
+                        if (cookieOut[0] == null || cookieOut[0].isEmpty())
+                            throw new Exception("登录成功但没拿到登录态，换个网络重试");
+                        authPrefs().edit().putString("cookie", cookieOut[0])
+                            .putString("email", email).apply();
+                        runOnUiThread(() -> {
+                            dlg.dismiss(); refreshAccountUi();
+                            toast("登录成功，任务会绑到你的账号");
+                            startJobWatcher();
+                        });
+                    } catch (Exception e) {
+                        runOnUiThread(() -> { toast(errMsg(e));
+                            ok.setEnabled(true);
+                            ok.setText(register ? "注册并登录" : "登录"); });
+                    }
+                });
+            }));
+        dlg.show();
+    }
+    // 统一账号 POST；cookieOut 非空时回填 Set-Cookie 拼成的 Cookie 头
+    JSONObject authPost(String path, JSONObject body, String[] cookieOut) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(AUTH_BASE + path).openConnection();
+        conn.setConnectTimeout(10000); conn.setReadTimeout(10000);
+        conn.setRequestMethod("POST"); conn.setDoOutput(true);
+        conn.setRequestProperty("Content-Type", "application/json");
+        try (OutputStream os = conn.getOutputStream()) {
+            os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+        }
+        int code = conn.getResponseCode();
+        String resp = readStream(code >= 200 && code < 300
+            ? conn.getInputStream() : conn.getErrorStream());
+        JSONObject j;
+        try { j = new JSONObject(resp); } catch (Exception e) { j = new JSONObject(); }
+        if (code < 200 || code >= 300) {
+            String err = j.optString("error", "");
+            throw new Exception(err.isEmpty() ? "请求失败（" + code + "）" : err);
+        }
+        if (cookieOut != null) {
+            StringBuilder sb = new StringBuilder();
+            java.util.List<String> cookies = conn.getHeaderFields().get("Set-Cookie");
+            if (cookies != null) for (String c : cookies) {
+                String pair = c.split(";", 2)[0].trim();
+                if (pair.contains("=") && !pair.endsWith("=")) {
+                    if (sb.length() > 0) sb.append("; ");
+                    sb.append(pair);
+                }
+            }
+            cookieOut[0] = sb.toString();
+        }
+        return j;
+    }
+
+    // ---------- 我的任务（绑账号，重启/重装登录后拉回） ----------
+    void showMyJobs() {
+        if (authEmail().isEmpty()) {
+            toast("先登录，任务记录绑账号后重启不丢");
+            showAuthDialog(false);
+            return;
+        }
+        toast("正在拉取你的任务…");
+        ioExec.execute(() -> {
             try {
-                HttpURLConnection conn = (HttpURLConnection) new URL(API_BASE + "/app-version").openConnection();
-                conn.setConnectTimeout(15000); conn.setReadTimeout(15000);
+                HttpURLConnection conn = (HttpURLConnection)
+                    new URL(API_BASE + "/my-jobs").openConnection();
+                addAuth(conn);
+                conn.setConnectTimeout(10000); conn.setReadTimeout(15000);
                 int code = conn.getResponseCode();
-                String body = readStream(code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream());
-                if (code < 200 || code >= 300) throw new Exception("检查失败，稍后再试");
-                JSONObject v = new JSONObject(body);
-                int latest = v.optInt("version_code", 0);
-                String verName = v.optString("version", "");
-                String url = v.optString("url", "");
-                String notes = v.optString("notes", "");
+                String body = readStream(code >= 200 && code < 300
+                    ? conn.getInputStream() : conn.getErrorStream());
+                if (code == 401) throw new Exception("登录过期了，重新登录一下");
+                if (code < 200 || code >= 300) throw new Exception("拉取失败（" + code + "）");
+                JSONArray jobsArr = new JSONObject(body).optJSONArray("jobs");
+                runOnUiThread(() -> showMyJobsDialog(jobsArr));
+            } catch (Exception e) {
+                runOnUiThread(() -> showErrorDialog("拉取任务失败", errMsg(e)));
+            }
+        });
+    }
+    void showMyJobsDialog(JSONArray jobsArr) {
+        if (jobsArr == null || jobsArr.length() == 0) {
+            new android.app.AlertDialog.Builder(this).setTitle("我的任务")
+                .setMessage("还没有云端任务。做一次 NCM 云端转换或 AI 分轨，就会记录在这里，重启也不丢。")
+                .setPositiveButton("好", null).show();
+            return;
+        }
+        String[] labels = new String[jobsArr.length()];
+        for (int i = 0; i < jobsArr.length(); i++) {
+            JSONObject j = jobsArr.optJSONObject(i);
+            if (j == null) { labels[i] = "任务"; continue; }
+            String st = j.optString("status", "");
+            String stCn = "done".equals(st) ? "已完成，点下载结果"
+                : "error".equals(st) ? "失败"
+                : ("expired".equals(st) || "deleted".equals(st)) ? "已过期删除"
+                : "处理中 " + j.optInt("progress") + "%";
+            String nm = j.optString("orig_name", "");
+            if (nm.isEmpty()) nm = j.optString("name", "任务");
+            String durTxt = "";
+            if ("stems".equals(j.optString("kind")) || "stems".equals(j.optString("type"))) {
+                if ("done".equals(st) || "error".equals(st) || "deleted".equals(st)) {
+                    if (j.has("duration_seconds") && !j.isNull("duration_seconds"))
+                        durTxt = " · 本次分轨用时 " + fmtDur(j.optLong("duration_seconds"))
+                            + (j.optBoolean("cache_hit") ? " · 命中缓存" : "");
+                } else if ("queued".equals(st)) {
+                    durTxt = " · 排队中已等 " + fmtDur(j.optLong("queue_seconds", 0));
+                } else if ("running".equals(st)) {
+                    durTxt = " · 分轨中已用 " + fmtDur(j.optLong("run_seconds", 0));
+                }
+            }
+            String errTxt = j.optString("error", "");
+            if (errTxt.isEmpty()) errTxt = j.optString("message", "");
+            labels[i] = nm + "\n" + stCn
+                + ("error".equals(st) && !errTxt.isEmpty() ? "：" + errTxt : "") + durTxt
+                + (j.optString("expires_text", "").isEmpty() ? ""
+                    : " · " + j.optString("expires_text"));
+        }
+        new android.app.AlertDialog.Builder(this).setTitle("我的任务")
+            .setItems(labels, (d, which) -> {
+                JSONObject j = jobsArr.optJSONObject(which);
+                if (j == null) return;
+                if ("done".equals(j.optString("status"))) downloadMyJob(j);
+                else if ("error".equals(j.optString("status"))) {
+                    String err = j.optString("error", "");
+                    if (err.isEmpty()) err = j.optString("message", "任务失败，服务器没给原因");
+                    showErrorDialog("任务失败", j.optString("orig_name", "任务") + "\n" + err);
+                } else toast("这个任务还没完成，好了会通知你");
+            })
+            .setNegativeButton("关闭", null).show();
+    }
+    void downloadMyJob(JSONObject job) {
+        String jid = job.optString("id");
+        JSONArray files = job.optJSONArray("files");
+        if (jid.isEmpty() || files == null || files.length() == 0) {
+            toast("这个任务没有可下载的结果"); return;
+        }
+        toast("正在下载任务结果…");
+        ioExec.execute(() -> {
+            int okCount = 0;
+            try {
+                for (int i = 0; i < files.length(); i++) {
+                    JSONObject f = files.optJSONObject(i);
+                    String name = f != null ? f.optString("name")
+                        : files.optString(i);
+                    if (name == null || name.isEmpty() || name.equals("cover.jpg")) continue;
+                    File tmp = downloadJobFile(jid, name, null);
+                    saveFileToOutput(tmp, name, null);
+                    okCount++;
+                }
+                final int n = okCount;
+                runOnUiThread(() -> toast(n > 0
+                    ? "已下载 " + n + " 个文件到保存目录" : "没有可下载的文件"));
+            } catch (Exception e) {
+                runOnUiThread(() -> showErrorDialog("下载失败", errMsg(e)));
+            }
+        });
+    }
+
+    // 任务完成通知（轮询+本地通知，无第三方推送通道）
+    void notifyJobDone(String jid, String msg) {
+        try {
+            SharedPreferences sp = getSharedPreferences("job_notify", MODE_PRIVATE);
+            if (sp.getBoolean("n_" + jid, false)) return;
+            sp.edit().putBoolean("n_" + jid, true).apply();
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm == null) return;
+            String ch = "yousj_jobs";
+            if (Build.VERSION.SDK_INT >= 26)
+                nm.createNotificationChannel(new NotificationChannel(
+                    ch, "任务完成", NotificationManager.IMPORTANCE_DEFAULT));
+            Intent open = new Intent(this, MainActivity.class)
+                .putExtra("open_my_jobs", true)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            PendingIntent pi = PendingIntent.getActivity(this, jid.hashCode(), open,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                ? new Notification.Builder(this, ch) : new Notification.Builder(this);
+            b.setContentTitle("Yousj 任务完成")
+             .setContentText(msg == null || msg.isEmpty() ? "点开下载结果" : msg)
+             .setSmallIcon(android.R.drawable.stat_sys_download_done)
+             .setContentIntent(pi).setAutoCancel(true);
+            nm.notify(7000 + Math.abs(jid.hashCode() % 1000), b.build());
+        } catch (Exception ignored) {}
+    }
+    // 登录后后台轮询我的任务，完成就通知（App 被杀时下次打开也会补通知未读完成任务）
+    void startJobWatcher() {
+        if (jobWatchRunning || authEmail().isEmpty()) return;
+        jobWatchRunning = true;
+        ioExec.execute(() -> {
+            try {
+                while (!authEmail().isEmpty()) {
+                    try {
+                        HttpURLConnection conn = (HttpURLConnection)
+                            new URL(API_BASE + "/my-jobs").openConnection();
+                        addAuth(conn);
+                        conn.setConnectTimeout(10000); conn.setReadTimeout(15000);
+                        if (conn.getResponseCode() == 200) {
+                            JSONArray arr = new JSONObject(readStream(conn.getInputStream()))
+                                .optJSONArray("jobs");
+                            if (arr != null) for (int i = 0; i < arr.length(); i++) {
+                                JSONObject j = arr.optJSONObject(i);
+                                if (j != null && "done".equals(j.optString("status")))
+                                    notifyJobDone(j.optString("id"),
+                                        j.optString("name", "任务") + " 已完成，点开下载结果");
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                    Thread.sleep(30000);
+                }
+            } catch (InterruptedException ignored) {
+            } finally { jobWatchRunning = false; }
+        });
+    }
+
+    // 检查更新：短超时+自动重试一次，任何路径都复位按钮，失败给重试入口
+    void checkUpdate() {
+        if (updating) { toast("正在检查/下载更新，稍等一下"); return; }
+        updating = true;
+        btnBusy(updateBtn, "检查中…");
+        ioExec.execute(() -> {
+            Exception lastErr = null;
+            try {
+                JSONObject v = null;
+                for (int attempt = 0; attempt < 2 && v == null; attempt++) {
+                    try {
+                        HttpURLConnection conn = (HttpURLConnection)
+                            new URL(API_BASE + "/app-version").openConnection();
+                        conn.setConnectTimeout(6000); conn.setReadTimeout(6000);
+                        conn.setRequestProperty("Cache-Control", "no-cache");
+                        int code = conn.getResponseCode();
+                        String body = readStream(code >= 200 && code < 300
+                            ? conn.getInputStream() : conn.getErrorStream());
+                        if (code < 200 || code >= 300)
+                            throw new Exception("服务器返回 " + code);
+                        v = new JSONObject(body);
+                    } catch (Exception e) {
+                        lastErr = e;
+                        if (attempt == 0) Thread.sleep(800);
+                    }
+                }
+                if (v == null) throw lastErr != null ? lastErr
+                    : new Exception("连不上服务器");
+                final int latest = v.optInt("version_code", 0);
+                final String verName = v.optString("version", "");
+                final String url = v.optString("url", "");
+                final String backup = v.optString("url_backup", "");
+                final String notes = v.optString("notes", "");
                 int mine = getPackageManager().getPackageInfo(getPackageName(), 0).versionCode;
                 runOnUiThread(() -> {
-                    updateBtn.setEnabled(true); updateBtn.setText("检查更新");
+                    updating = false;
+                    btnReady(updateBtn, "检查更新");
                     if (latest > mine && !url.isEmpty()) {
                         new android.app.AlertDialog.Builder(this)
                             .setTitle("有新版 v" + verName)
-                            .setMessage(notes.isEmpty() ? "点更新下载新版，覆盖安装不用卸载。" : notes)
-                            .setPositiveButton("立即更新", (d, w) -> downloadUpdate(url))
+                            .setMessage(notes.isEmpty()
+                                ? "点更新下载新版，覆盖安装不用卸载。" : notes)
+                            .setPositiveButton("立即更新",
+                                (d, w) -> downloadUpdate(url, backup))
                             .setNegativeButton("以后再说", null)
                             .show();
                     } else {
@@ -1635,46 +2500,219 @@ public class MainActivity extends Activity {
                     }
                 });
             } catch (Exception e) {
+                final String msg = errMsg(e);
                 runOnUiThread(() -> {
-                    updateBtn.setEnabled(true); updateBtn.setText("检查更新");
-                    toast(e.getMessage() == null ? "检查失败，稍后再试" : e.getMessage());
+                    updating = false;
+                    btnReady(updateBtn, "检查更新");
+                    new android.app.AlertDialog.Builder(this)
+                        .setTitle("检查更新失败")
+                        .setMessage("连不上更新服务器（" + msg + "）。检查网络后重试。")
+                        .setPositiveButton("重试", (d, w) -> checkUpdate())
+                        .setNeutralButton("复制报错", (d, w) -> copyText("检查更新失败：" + msg))
+                        .setNegativeButton("取消", null)
+                        .show();
                 });
             }
         });
     }
 
-    void downloadUpdate(String url) {
-        toast("正在下载新版…");
-        exec.execute(() -> {
-            try {
-                HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
-                conn.setConnectTimeout(20000); conn.setReadTimeout(300000);
-                conn.setInstanceFollowRedirects(true);
-                int code = conn.getResponseCode();
-                if (code < 200 || code >= 300) throw new Exception("下载失败（" + code + "）");
-                File apk = new File(getCacheDir(), "YousjNCM-update.apk");
-                try (InputStream is = conn.getInputStream(); OutputStream os = new FileOutputStream(apk)) {
-                    byte[] buf = new byte[65536]; int n;
-                    while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
-                }
-                runOnUiThread(() -> {
-                    try {
-                        Uri uri = Uri.parse("content://cc.yousj.ncmconverter.apkprovider/" + apk.getName());
-                        Intent it = new Intent(Intent.ACTION_VIEW);
-                        it.setDataAndType(uri, "application/vnd.android.package-archive");
-                        it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                        startActivity(it);
-                    } catch (Exception e) {
-                        toast("下载好了，但打开安装失败：" + e.getMessage());
+    // 下载更新：自有源优先、备用源自动切换，大进度条+百分比+大小，可取消
+    void downloadUpdate(String url, String backup) {
+        if (updating) { toast("正在下载更新，稍等一下"); return; }
+        updating = true;
+        updateCancelled = false;
+        btnBusy(updateBtn, "下载中…");
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(22), dp(14), dp(22), dp(6));
+        TextView pctTv = tv("准备下载…", 26, AMBER, true);
+        pctTv.setGravity(Gravity.CENTER);
+        box.addView(pctTv);
+        ProgressBar bar = new ProgressBar(this, null,
+            android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(100); bar.setProgress(0);
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(-1, dp(14));
+        barLp.topMargin = dp(12);
+        box.addView(bar, barLp);
+        TextView sizeTv = tv("", 13, MUTED, false);
+        sizeTv.setGravity(Gravity.CENTER);
+        sizeTv.setPadding(0, dp(8), 0, 0);
+        box.addView(sizeTv);
+        android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
+            .setTitle("正在下载新版")
+            .setView(box)
+            .setNegativeButton("取消下载", (d, w) -> {
+                updateCancelled = true;
+                HttpURLConnection c = updateConn;
+                if (c != null) c.disconnect();
+            })
+            .setCancelable(false)
+            .create();
+        dlg.show();
+        ioExec.execute(() -> {
+            String[] sources = (backup != null && !backup.isEmpty()
+                && !backup.equals(url)) ? new String[]{url, backup} : new String[]{url};
+            Exception lastErr = null;
+            File apk = new File(getCacheDir(), "YousjNCM-update.apk");
+            boolean ok = false;
+            for (int si = 0; si < sources.length && !ok && !updateCancelled; si++) {
+                final int srcIdx = si;
+                try {
+                    HttpURLConnection conn = (HttpURLConnection)
+                        new URL(sources[si]).openConnection();
+                    updateConn = conn;
+                    conn.setConnectTimeout(10000); conn.setReadTimeout(20000);
+                    conn.setInstanceFollowRedirects(true);
+                    int code = conn.getResponseCode();
+                    if (code < 200 || code >= 300)
+                        throw new Exception("下载源返回 " + code);
+                    long total = conn.getContentLengthLong();
+                    try (InputStream is = conn.getInputStream();
+                         OutputStream os = new FileOutputStream(apk)) {
+                        copyWithProgress(is, os, total, (done, t) -> runOnUiThread(() -> {
+                            int pct = t > 0 ? (int) Math.min(100, done * 100 / t) : 0;
+                            bar.setProgress(pct);
+                            pctTv.setText(t > 0 ? pct + "%" : humanSize(done));
+                            sizeTv.setText(humanSize(done)
+                                + (t > 0 ? " / " + humanSize(t) : "")
+                                + (srcIdx > 0 ? " · 备用源" : " · yousj.cc"));
+                            updateBtn.setText("下载中 " + pct + "%");
+                        }));
                     }
-                });
-            } catch (Exception e) {
-                runOnUiThread(() -> toast(e.getMessage() == null ? "下载失败，稍后再试" : e.getMessage()));
+                    if (updateCancelled) break;
+                    if (total > 0 && apk.length() != total)
+                        throw new Exception("文件不完整（" + apk.length() + "/" + total + "）");
+                    try (InputStream fis = new FileInputStream(apk)) {
+                        if (fis.read() != 'P' || fis.read() != 'K')
+                            throw new Exception("下载到的不是安装包");
+                    }
+                    ok = true;
+                } catch (Exception e) {
+                    lastErr = e;
+                    if (!updateCancelled && si + 1 < sources.length)
+                        runOnUiThread(() -> {
+                            pctTv.setText("换备用源…");
+                            sizeTv.setText("主源失败，正在切换");
+                            bar.setProgress(0);
+                        });
+                } finally { updateConn = null; }
             }
+            final boolean success = ok;
+            final String failMsg = lastErr != null ? errMsg(lastErr) : "下载失败";
+            runOnUiThread(() -> {
+                updating = false;
+                btnReady(updateBtn, "检查更新");
+                try { dlg.dismiss(); } catch (Exception ignored) {}
+                if (updateCancelled) { toast("已取消下载"); return; }
+                if (!success) {
+                    new android.app.AlertDialog.Builder(this)
+                        .setTitle("下载更新失败")
+                        .setMessage(failMsg + "。检查网络后重试。")
+                        .setPositiveButton("重试", (d, w) -> downloadUpdate(url, backup))
+                        .setNeutralButton("复制报错", (d, w) -> copyText("下载更新失败：" + failMsg))
+                        .setNegativeButton("取消", null)
+                        .show();
+                    return;
+                }
+                toast("新版下载好了，正在打开安装…");
+                try {
+                    Uri uri = Uri.parse("content://cc.yousj.ncmconverter.apkprovider/"
+                        + apk.getName());
+                    Intent it = new Intent(Intent.ACTION_VIEW);
+                    it.setDataAndType(uri, "application/vnd.android.package-archive");
+                    it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(it);
+                } catch (Exception e) {
+                    showErrorDialog("打开安装失败", "新版下载好了，但打开安装失败：" + errMsg(e));
+                }
+            });
         });
+    }
+
+    // ---- 保存/下载进度：点击瞬间先变状态，后台分块拷贝/下载时回调百分比 ----
+    interface BytesCb { void onBytes(long done, long total); }
+    static String progressText(String verb, long done, long total) {
+        if (total > 0) return verb + " " + Math.min(100, done * 100 / total) + "%";
+        return verb + " " + humanSize(done);
+    }
+    // 分块拷贝并回调进度（节流：百分比变化或 150ms 才回调，避免刷爆主线程）
+    static void copyWithProgress(InputStream is, OutputStream os, long total, BytesCb cb) throws Exception {
+        byte[] buf = new byte[65536]; int n; long done = 0;
+        long lastAt = 0; int lastPct = -1;
+        while ((n = is.read(buf)) > 0) {
+            os.write(buf, 0, n); done += n;
+            if (cb != null) {
+                int pct = total > 0 ? (int) (done * 100 / total) : -1;
+                long now = System.currentTimeMillis();
+                if (pct != lastPct || now - lastAt >= 150) {
+                    lastPct = pct; lastAt = now; cb.onBytes(done, total);
+                }
+            }
+        }
+        os.flush();
+        if (cb != null) cb.onBytes(done, total > 0 ? total : done);
+    }
+    void btnBusy(Button b, String text) {
+        if (b == null) return;
+        b.setEnabled(false); b.setAlpha(0.75f); b.setText(text);
+    }
+    void btnReady(Button b, String text) {
+        if (b == null) return;
+        b.setEnabled(true); b.setAlpha(1f); b.setText(text);
+    }
+    static String errMsg(Exception e) {
+        String m = e.getMessage();
+        return m == null || m.isEmpty() ? e.getClass().getSimpleName() : m;
     }
 
     void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
+
+    void copyText(String s) {
+        try {
+            android.content.ClipboardManager cm =
+                (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("yousj", s));
+            toast("已复制");
+        } catch (Exception ignored) {}
+    }
+
+    /** 长报错全文弹窗：可滚动、可选中、带复制按钮，方便发给助手看。 */
+    void showErrorDialog(String title, String msg) {
+        String full = msg == null ? "" : msg;
+        TextView t = tv(full, 14.5f, INK, false);
+        t.setLineSpacing(dp(4), 1f);
+        t.setTextIsSelectable(true);
+        t.setPadding(dp(22), dp(16), dp(22), dp(8));
+        ScrollView sv = new ScrollView(this);
+        sv.addView(t);
+        new android.app.AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(sv)
+            .setPositiveButton("复制全文", (d, w) -> copyText(full))
+            .setNegativeButton("关闭", null)
+            .show();
+    }
+
+    /** 坏文件弹窗；av3a 三维声给「去在线版找这首」入口，不当损坏。 */
+    void showBadDialog(Job j, String tail) {
+        if (AudioCheck.isAv3aMsg(j.badReason)) {
+            String q = ((j.artist == null ? "" : j.artist + " ")
+                + (j.title == null ? stripExt(j.name) : j.title)).trim();
+            new android.app.AlertDialog.Builder(this)
+                .setTitle("三维声版本播不了")
+                .setMessage(j.name + "\n" + j.badReason)
+                .setPositiveButton("去在线版找这首", (d, w) -> {
+                    Intent it = new Intent(this, PlayerActivity.class);
+                    it.putExtra("online_query", q);
+                    startActivity(it);
+                })
+                .setNegativeButton("关闭", null)
+                .show();
+            return;
+        }
+        showErrorDialog("这个文件已损坏", j.name + "\n已损坏：" + j.badReason + "\n" + tail);
+    }
 
     static String stripExt(String n) {
         int i = n.lastIndexOf('.');
@@ -1716,7 +2754,7 @@ public class MainActivity extends Activity {
         static final byte[] CORE_KEY = {0x68,0x7A,0x48,0x52,0x41,0x6D,0x73,0x6F,0x35,0x6B,0x49,0x6E,0x62,0x61,0x78,0x57};
         static final byte[] META_KEY = {0x23,0x31,0x34,0x6C,0x6A,0x6B,0x5F,0x21,0x5C,0x5D,0x26,0x30,0x55,0x3C,0x27,0x28};
 
-        static class Meta { String title, artist, album, format, albumPic; byte[] cover; }
+        static class Meta { String title, artist, album, format, albumPic; byte[] cover; long durationMs = -1; long bitrate = -1; }
         static class Result { byte[] audio; String format; Meta meta; }
 
         static byte[] aesEcbDecrypt(byte[] key, byte[] data) throws Exception {
@@ -1739,19 +2777,29 @@ public class MainActivity extends Activity {
         static class Head { Meta meta; byte[] rc4Key; int audioOff; }
 
         static Head parseHead(byte[] data) throws Exception {
-            if (data.length < 14 || !"CTENFDAM".equals(new String(data, 0, 8, StandardCharsets.US_ASCII)))
-                throw new Exception("不是有效的 NCM 文件");
+            if (data.length < 14)
+                throw new Exception("文件太小（只有 " + data.length + " 字节），不像完整的 NCM");
+            if (!"CTENFDAM".equals(new String(data, 0, 8, StandardCharsets.US_ASCII)))
+                throw new Exception("文件头不是 NCM（CTENFDAM），文件已损坏或不是 NCM");
             Head h = new Head();
             h.meta = new Meta();
             int off = 10;
             int klen = u32(data, off); off += 4;
+            if (klen <= 0 || klen > 4096 || off + klen > data.length)
+                throw new Exception("密钥段损坏（声明 " + klen + " 字节，文件只有 " + data.length + " 字节），文件可能被截断");
             byte[] kdata = new byte[klen];
             for (int i = 0; i < klen; i++) kdata[i] = (byte) (data[off + i] ^ 0x64);
             off += klen;
             byte[] plainKey = aesEcbDecrypt(CORE_KEY, kdata);
+            if (plainKey.length <= 17)
+                throw new Exception("密钥解密失败，文件已损坏");
             h.rc4Key = new byte[plainKey.length - 17];
             System.arraycopy(plainKey, 17, h.rc4Key, 0, h.rc4Key.length);
+            if (off + 4 > data.length)
+                throw new Exception("元信息段缺失，文件被截断");
             int mlen = u32(data, off); off += 4;
+            if (mlen < 0 || off + mlen > data.length)
+                throw new Exception("元信息段损坏（声明 " + mlen + " 字节，文件只有 " + data.length + " 字节），文件可能被截断");
             if (mlen > 0) {
                 byte[] mdata = new byte[mlen];
                 for (int i = 0; i < mlen; i++) mdata[i] = (byte) (data[off + i] ^ 0x63);
@@ -1766,6 +2814,8 @@ public class MainActivity extends Activity {
                     h.meta.album = o.optString("album", null);
                     h.meta.format = o.optString("format", null);
                     h.meta.albumPic = o.optString("albumPic", null);
+                    h.meta.durationMs = o.optLong("duration", -1);
+                    h.meta.bitrate = o.optLong("bitrate", -1);
                     JSONArray artists = o.optJSONArray("artist");
                     if (artists != null && artists.length() > 0) {
                         StringBuilder sb = new StringBuilder();
@@ -1780,15 +2830,21 @@ public class MainActivity extends Activity {
                     }
                 } catch (Exception ignored) {}
             }
+            if (off + 4 + 5 + 4 > data.length)
+                throw new Exception("封面段缺失，文件被截断");
             off += 4; // crc
             off += 5; // gap
             int clen = u32(data, off); off += 4;
-            if (clen > 0 && off + clen <= data.length) {
+            if (clen < 0 || off + clen > data.length)
+                throw new Exception("封面段损坏（声明 " + clen + " 字节，文件只有 " + data.length + " 字节），文件可能被截断");
+            if (clen > 0) {
                 h.meta.cover = new byte[clen];
                 System.arraycopy(data, off, h.meta.cover, 0, clen);
             }
             off += clen;
             h.audioOff = off;
+            if (data.length - off < 4096)
+                throw new Exception("音频数据太少（只有 " + (data.length - off) + " 字节），文件被截断");
             return h;
         }
 
@@ -1796,25 +2852,217 @@ public class MainActivity extends Activity {
             try { return parseHead(headBytes).meta; } catch (Exception e) { return null; }
         }
 
-        static Result decrypt(byte[] data) throws Exception {
-            Head h = parseHead(data);
-            byte[] audio = new byte[data.length - h.audioOff];
-            System.arraycopy(data, h.audioOff, audio, 0, audio.length);
+        static int[] keyBox(byte[] rc4Key) {
             int[] box = new int[256];
             for (int i = 0; i < 256; i++) box[i] = i;
             int j = 0;
             for (int i = 0; i < 256; i++) {
-                j = (j + box[i] + (h.rc4Key[i % h.rc4Key.length] & 0xFF)) & 0xFF;
+                j = (j + box[i] + (rc4Key[i % rc4Key.length] & 0xFF)) & 0xFF;
                 int t = box[i]; box[i] = box[j]; box[j] = t;
             }
+            return box;
+        }
+
+        /** 转换前完整性检测：结构 + 解密音频头 + 实际时长对比。
+         *  口径：以实际解码时长为准，与元信息时长差 ≤5 秒正常（283/284 没事），
+         *  实际短超 5 秒才判截断；大小估算（时长×码率）不单独判死，
+         *  VBR/码率标注不准/封面标签占比都会让估算偏差。返回 null=好文件。 */
+        static String validate(byte[] data) {
+            Head h;
+            try { h = parseHead(data); }
+            catch (Exception e) { return e.getMessage(); }
+            int audioLen = data.length - h.audioOff;
+            // 只解密音频头验格式/三维声：超清母带整段拷贝会爆内存闪退。
+            // FLAC/WAV/M4A 时长在头里；MP3 逐帧时长只在整段都在时算，大文件跳过不判死
+            int headLen = Math.min(audioLen, 2 * 1024 * 1024);
+            byte[] audio = new byte[headLen];
+            System.arraycopy(data, h.audioOff, audio, 0, headLen);
+            int[] box = keyBox(h.rc4Key);
+            for (int i = 0; i < headLen; i++) {
+                int jj = (i + 1) & 0xFF;
+                audio[i] ^= (byte) box[(box[jj] + box[(box[jj] + jj) & 0xFF]) & 0xFF];
+            }
+            String fmt = AudioCheck.sniff(audio);
+            // Audio Vivid 三维声：文件完好但没解码器，提前说清，不当损坏报
+            if ("av3a".equals(fmt)
+                    || (h.meta.format != null
+                        && "av3a".equals(h.meta.format.toLowerCase(Locale.ROOT))))
+                return AudioCheck.AV3A_MSG;
+            if (fmt.isEmpty())
+                return "解密出的不是音频数据，文件已损坏";
+            long actualMs = (("mp3".equals(fmt) || "aac".equals(fmt) || "ogg".equals(fmt))
+                    && headLen < audioLen) ? -1 : AudioCheck.actualDurationMs(audio, fmt);
+            String dp = AudioCheck.durationProblem(actualMs, h.meta.durationMs);
+            if (dp != null) return dp;
+            return null;
+        }
+
+
+        static class Probe { Meta meta; String format; String problem; }
+        static class StreamHead { Meta meta; byte[] rc4Key; }
+
+        static byte[] readExact(InputStream in, int n) throws Exception {
+            byte[] b = new byte[n]; int off = 0;
+            while (off < n) {
+                int r = in.read(b, off, n - off);
+                if (r < 0) throw new Exception("文件被截断（读到一半没了）");
+                off += r;
+            }
+            return b;
+        }
+        static void skipExact(InputStream in, long n) throws Exception {
+            byte[] buf = new byte[65536];
+            while (n > 0) {
+                int r = in.read(buf, 0, (int) Math.min(buf.length, n));
+                if (r < 0) throw new Exception("文件被截断（读到一半没了）");
+                n -= r;
+            }
+        }
+        static void parseMetaData(byte[] mdata, Meta meta) {
+            try {
+                String b64 = new String(mdata, 22, mdata.length - 22, StandardCharsets.US_ASCII);
+                byte[] raw = Base64.getDecoder().decode(b64);
+                byte[] plain = aesEcbDecrypt(META_KEY, raw);
+                String json = new String(plain, 6, plain.length - 6, StandardCharsets.UTF_8);
+                JSONObject o = new JSONObject(json);
+                meta.title = o.optString("musicName", null);
+                meta.album = o.optString("album", null);
+                meta.format = o.optString("format", null);
+                meta.albumPic = o.optString("albumPic", null);
+                meta.durationMs = o.optLong("duration", -1);
+                meta.bitrate = o.optLong("bitrate", -1);
+                JSONArray artists = o.optJSONArray("artist");
+                if (artists != null && artists.length() > 0) {
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = 0; i < artists.length(); i++) {
+                        JSONArray a = artists.optJSONArray(i);
+                        if (a != null && a.length() > 0) {
+                            if (sb.length() > 0) sb.append(" / ");
+                            sb.append(a.optString(0));
+                        }
+                    }
+                    meta.artist = sb.toString();
+                }
+            } catch (Exception ignored) {}
+        }
+
+        /** 流式解析 NCM 头（密钥/元信息/封面），读完正好停在音频数据起点。
+         *  超清母带几百 MB 也只占几 MB 内存，不整文件进内存。 */
+        static StreamHead parseStreamHead(InputStream in) throws Exception {
+            byte[] magic = readExact(in, 8);
+            if (!"CTENFDAM".equals(new String(magic, StandardCharsets.US_ASCII)))
+                throw new Exception("文件头不是 NCM（CTENFDAM），文件已损坏或不是 NCM");
+            readExact(in, 2);
+            int klen = u32(readExact(in, 4), 0);
+            if (klen <= 0 || klen > 4096) throw new Exception("密钥段损坏，文件可能被截断");
+            byte[] kdata = readExact(in, klen);
+            for (int i = 0; i < klen; i++) kdata[i] ^= 0x64;
+            byte[] plainKey = aesEcbDecrypt(CORE_KEY, kdata);
+            if (plainKey.length <= 17) throw new Exception("密钥解密失败，文件已损坏");
+            StreamHead h = new StreamHead();
+            h.meta = new Meta();
+            h.rc4Key = new byte[plainKey.length - 17];
+            System.arraycopy(plainKey, 17, h.rc4Key, 0, h.rc4Key.length);
+            int mlen = u32(readExact(in, 4), 0);
+            if (mlen < 0 || mlen > 4 * 1024 * 1024) throw new Exception("元信息段损坏，文件可能被截断");
+            if (mlen > 0) {
+                byte[] mdata = readExact(in, mlen);
+                for (int i = 0; i < mlen; i++) mdata[i] ^= 0x63;
+                parseMetaData(mdata, h.meta);
+            }
+            readExact(in, 4); readExact(in, 5);
+            int clen = u32(readExact(in, 4), 0);
+            if (clen < 0 || clen > 64 * 1024 * 1024) throw new Exception("封面段损坏，文件可能被截断");
+            if (clen > 0 && clen <= 8 * 1024 * 1024) h.meta.cover = readExact(in, clen);
+            else if (clen > 0) skipExact(in, clen);
+            return h;
+        }
+
+        static byte[] keystream(byte[] rc4Key) {
+            int[] box = keyBox(rc4Key);
+            byte[] ks = new byte[256];
+            for (int i = 0; i < 256; i++) {
+                int jj = (i + 1) & 0xFF;
+                ks[i] = (byte) box[(box[jj] + box[(box[jj] + jj) & 0xFF]) & 0xFF];
+            }
+            return ks;
+        }
+
+        /** 只读头+音频头 1MB 判定：三维声 av3a 在这里拦，超清母带 FLAC 正常放行。 */
+        static Probe probeStream(InputStream in) {
+            Probe pr = new Probe();
+            try {
+                StreamHead h = parseStreamHead(in);
+                pr.meta = h.meta;
+                byte[] head = new byte[1024 * 1024];
+                int n = 0, r;
+                while (n < head.length && (r = in.read(head, n, head.length - n)) > 0) n += r;
+                if (n < 4096) { pr.problem = "音频数据太少，文件被截断"; return pr; }
+                byte[] ks = keystream(h.rc4Key);
+                for (int i = 0; i < n; i++) head[i] ^= ks[i & 0xFF];
+                byte[] exact = n == head.length ? head : java.util.Arrays.copyOf(head, n);
+                String fmt = AudioCheck.sniff(exact);
+                if ("av3a".equals(fmt) || (h.meta.format != null
+                        && "av3a".equals(h.meta.format.toLowerCase(Locale.ROOT)))) {
+                    pr.problem = AudioCheck.AV3A_MSG; return pr;
+                }
+                if (fmt.isEmpty()) { pr.problem = "解密出的不是音频数据，文件已损坏"; return pr; }
+                pr.format = fmt;
+                return pr;
+            } catch (Exception e) {
+                pr.problem = e.getMessage() == null ? "NCM 结构损坏" : e.getMessage();
+                return pr;
+            }
+        }
+
+        /** 流式解密到文件（边读边写），返回 meta/实际内芯格式，audio 不进内存。 */
+        static Result decryptStreamToFile(InputStream in, File out) throws Exception {
+            StreamHead h = parseStreamHead(in);
+            byte[] ks = keystream(h.rc4Key);
+            byte[] headCap = new byte[8192]; int headLen = 0;
+            long pos = 0;
+            try (BufferedOutputStream fos = new BufferedOutputStream(new FileOutputStream(out), 262144)) {
+                byte[] buf = new byte[262144]; int n;
+                while ((n = in.read(buf)) > 0) {
+                    for (int i = 0; i < n; i++) buf[i] ^= ks[(int) ((pos + i) & 0xFF)];
+                    if (headLen < headCap.length) {
+                        int c = Math.min(headCap.length - headLen, n);
+                        System.arraycopy(buf, 0, headCap, headLen, c); headLen += c;
+                    }
+                    fos.write(buf, 0, n);
+                    pos += n;
+                }
+            }
+            if (pos < 4096) throw new Exception("音频数据太少，文件被截断");
+            Result r = new Result();
+            r.meta = h.meta;
+            String fmt = AudioCheck.sniff(java.util.Arrays.copyOf(headCap, headLen));
+            if ("av3a".equals(fmt) || (h.meta.format != null
+                    && "av3a".equals(h.meta.format.toLowerCase(Locale.ROOT))))
+                throw new Exception(AudioCheck.AV3A_MSG);
+            if (fmt.isEmpty())
+                fmt = h.meta.format == null ? "" : h.meta.format.toLowerCase(Locale.ROOT);
+            r.format = fmt;
+            return r;
+        }
+
+        static Result decrypt(byte[] data) throws Exception {
+            Head h = parseHead(data);
+            byte[] audio = new byte[data.length - h.audioOff];
+            System.arraycopy(data, h.audioOff, audio, 0, audio.length);
+            int[] box = keyBox(h.rc4Key);
             for (int i = 0; i < audio.length; i++) {
                 int jj = (i + 1) & 0xFF;
                 audio[i] ^= (byte) box[(box[jj] + box[(box[jj] + jj) & 0xFF]) & 0xFF];
             }
             Result r = new Result();
             r.audio = audio; r.meta = h.meta;
-            String fmt = h.meta.format == null ? "" : h.meta.format.toLowerCase(Locale.ROOT);
-            if (fmt.isEmpty()) fmt = sniff(audio);
+            // 内芯格式以实际文件头为准：元信息 format 可能与内芯不一致
+            // （如写 mp3 内芯其实是 FLAC），按元信息走会把 ID3 拼到 FLAC
+            // 头上，成品 MediaExtractor 找不到音频轨道。元信息只作兜底。
+            String fmt = sniff(audio);
+            if (fmt.isEmpty())
+                fmt = h.meta.format == null ? "" : h.meta.format.toLowerCase(Locale.ROOT);
             r.format = fmt;
             return r;
         }
@@ -1828,6 +3076,7 @@ public class MainActivity extends Activity {
                 if (mp3.length > 10 && mp3[0] == 'I' && mp3[1] == 'D' && mp3[2] == '3') {
                     int sz = ((mp3[6] & 0x7F) << 21) | ((mp3[7] & 0x7F) << 14) | ((mp3[8] & 0x7F) << 7) | (mp3[9] & 0x7F);
                     start = 10 + sz;
+                    if ((mp3[5] & 0x10) != 0) start += 10; // ID3v2.4 footer，别把尾巴留在帧前
                     if (start > mp3.length) start = 0;
                 }
                 ByteArrayOutputStream frames = new ByteArrayOutputStream();

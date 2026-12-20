@@ -7,6 +7,10 @@ Prints JSON meta line to stdout: {"language":..., "lines":N}
 import json, os, sys
 
 MODEL_DIR = os.environ.get('WHISPER_MODEL', '/opt/yousj-audio-tools/models/faster-whisper-small')
+# faster-whisper 词级时间戳的 start 通常落在发声后约0.1~0.3s（DTW对齐偏晚），
+# 行首时间统一提前0.12s补偿。这是零点几秒级修正，不是几秒级：
+# 若整首晚几秒，多半是云端歌词版本/前奏差，不是转写时间戳的问题。
+WORD_LEAD_SEC = float(os.environ.get('LYRICS_WORD_LEAD_SEC', '0.12'))
 
 def fmt_ts(sec):
     if sec < 0: sec = 0
@@ -60,7 +64,7 @@ def main():
                     lines.append(fmt_ts(cur_start) + ' '.join(cur))
                     cur, cur_start = [], None
                 if cur_start is None:
-                    cur_start = w.start
+                    cur_start = max(0.0, w.start - WORD_LEAD_SEC)
                 cur.append(token)
                 prev_end = w.end
             if cur:
@@ -73,7 +77,7 @@ def main():
         raise SystemExit('no speech recognized')
     with open(out, 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines) + '\n')
-    print(json.dumps({'language': info.language, 'lines': len(lines)}))
+    print(json.dumps({'language': info.language, 'lines': len(lines), 'word_lead_sec': WORD_LEAD_SEC}))
 
 if __name__ == '__main__':
     main()
