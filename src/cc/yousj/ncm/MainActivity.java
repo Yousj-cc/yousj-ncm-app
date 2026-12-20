@@ -260,7 +260,7 @@ public class MainActivity extends Activity {
         h1.setIncludeFontPadding(false);
         h1.setPadding(0, dp(16), 0, 0);
         root.addView(h1);
-        TextView sub = tv("NCM 解密在手机本地完成，AI 分轨走云端。保留歌名、歌手、专辑和封面。", 13, MUTED, false);
+        TextView sub = tv("网易云 ncm（含三维声）/ QQ音乐 / 酷狗 / 酷我加密格式都在手机本地解密，AI 分轨走云端。", 13, MUTED, false);
         sub.setLineSpacing(dp(3), 1f); sub.setPadding(0, dp(7), 0, 0);
         root.addView(sub);
 
@@ -295,7 +295,7 @@ public class MainActivity extends Activity {
 
         // 说明卡
         LinearLayout info = card();
-        TextView dropBig = tv("把 .ncm 或音频文件扔进来", 16, INK, true); dropBig.setGravity(Gravity.CENTER); info.addView(dropBig);
+        TextView dropBig = tv("把 .ncm / .mflac / .kgm / .kwm 或音频文件扔进来", 16, INK, true); dropBig.setGravity(Gravity.CENTER); info.addView(dropBig);
         TextView infoSub = tv("自动扫描 Download/netease/cloudmusic/Music/ 里的 .ncm，也可打开系统文件管理器手动多选", 13f, MUTED, false); infoSub.setGravity(Gravity.CENTER);
         infoSub.setPadding(0, dp(5), 0, 0); infoSub.setLineSpacing(dp(2), 1f);
         info.addView(infoSub);
@@ -861,13 +861,16 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> refreshRow(j));
                 try {
                     // 转换后验证没通过会自动重试一次，源文件本身坏的不重试
+                    // 各平台加密格式/三维声服务器没解码器，强制本地解密/解码
+                    boolean forceLocal = EncryptedAudio.isEncrypted(j.name)
+                        || "av3a".equals(j.fmt);
                     try {
-                        if (convertEnhance || mode >= 3) convertCloudOne(j, mode);
+                        if ((convertEnhance || mode >= 3) && !forceLocal) convertCloudOne(j, mode);
                         else convertOne(j, mode);
                     } catch (Exception first) {
                         if (j.badReason != null) throw first;
                         runOnUiThread(() -> { j.msg = "验证没通过，自动重试中"; refreshRow(j); });
-                        if (convertEnhance || mode >= 3) convertCloudOne(j, mode);
+                        if ((convertEnhance || mode >= 3) && !forceLocal) convertCloudOne(j, mode);
                         else convertOne(j, mode);
                     }
                     j.state = 2; j.msg = "完成 · 已验证可播 · 待保存"
@@ -907,19 +910,16 @@ public class MainActivity extends Activity {
         File tmpOut = null;
         String srcFmt;
         try {
-            if (isNcm) {
-                Ncm.Result r;
-                try (InputStream in = openUri(j.uri)) {
-                    r = Ncm.decryptStreamToFile(in, tmpIn);
-                } catch (Exception e) {
-                    if (AudioCheck.isAv3aMsg(e.getMessage())) j.badReason = e.getMessage();
-                    throw e;
-                }
-                srcFmt = r.format;
-                if (r.meta != null) {
-                    if (r.meta.title != null) j.title = r.meta.title;
-                    j.artist = r.meta.artist; j.album = r.meta.album; j.cover = r.meta.cover;
-                    j.metaDurationMs = r.meta.durationMs;
+            if (isNcm || EncryptedAudio.isEncrypted(j.name)) {
+                // ncm（含三维声 av3a 本地解码）/ QQ / 酷狗 / 酷我：统一本地解密
+                Ncm.Meta[] metaOut = new Ncm.Meta[1];
+                srcFmt = EncryptedAudio.decryptAny(this, j.uri, j.name, tmpIn, metaOut,
+                    (pct, msg) -> runOnUiThread(() -> { j.msg = msg; refreshRow(j); }));
+                Ncm.Meta m = metaOut[0];
+                if (m != null) {
+                    if (m.title != null) j.title = m.title;
+                    j.artist = m.artist; j.album = m.album; j.cover = m.cover;
+                    j.metaDurationMs = m.durationMs;
                 }
             } else {
                 byte[] head = readAll(j.uri, 1024 * 1024);
@@ -934,6 +934,15 @@ public class MainActivity extends Activity {
                      OutputStream os = new BufferedOutputStream(new FileOutputStream(tmpIn), 262144)) {
                     byte[] buf = new byte[262144]; int n;
                     while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                }
+                if ("av3a".equals(srcFmt)) {
+                    File wav = new File(getCacheDir(), "av3a_" + System.nanoTime() + ".wav");
+                    try {
+                        Av3aDecoder.decode(this, tmpIn, wav,
+                            (pct, msg) -> runOnUiThread(() -> { j.msg = msg; refreshRow(j); }));
+                        copyFile(wav, tmpIn);
+                        srcFmt = "wav";
+                    } finally { wav.delete(); }
                 }
             }
             String base = safeName(j.title != null && !j.title.isEmpty() ? j.title : stripExt(j.name));
@@ -1640,26 +1649,29 @@ public class MainActivity extends Activity {
                     fields.put("enhance", stemsEnhance ? "1" : "0");
                     fields.put("quality", stemsQuality == 1 ? "max" : "standard");
                     String jid;
-                    if (job.name.toLowerCase(Locale.ROOT).endsWith(".ncm")) {
+                    if (job.name.toLowerCase(Locale.ROOT).endsWith(".ncm")
+                            || EncryptedAudio.isEncrypted(job.name)) {
                         runOnUiThread(() -> {
                             stemsProgress.setProgress(4);
-                            stemsStatusTv.setText("队列第 " + qn + "/" + qTotal + " 首「" + songName + "」：NCM 解密中（手机本地）…");
+                            stemsStatusTv.setText("队列第 " + qn + "/" + qTotal + " 首「" + songName + "」：解密中（手机本地）…");
                         });
                         decryptedTmp = new File(getCacheDir(), "stems_in_" + System.nanoTime() + ".bin");
-                        Ncm.Result r;
-                        try (InputStream in = openUri(job.uri)) {
-                            r = Ncm.decryptStreamToFile(in, decryptedTmp);
-                        }
-                        String title = r.meta != null && r.meta.title != null ? r.meta.title : stripExt(job.name);
-                        String artist = r.meta != null ? r.meta.artist : job.artist;
-                        if (r.meta != null) { job.title = title; job.artist = artist; job.album = r.meta.album; job.cover = r.meta.cover; }
+                        Ncm.Meta[] metaOut = new Ncm.Meta[1];
+                        String decFmt = EncryptedAudio.decryptAny(this, job.uri, job.name,
+                            decryptedTmp, metaOut,
+                            (pct, msg) -> runOnUiThread(() ->
+                                stemsStatusTv.setText("队列第 " + qn + "/" + qTotal + " 首「" + songName + "」：" + msg)));
+                        Ncm.Meta meta = metaOut[0];
+                        String title = meta != null && meta.title != null ? meta.title : stripExt(job.name);
+                        String artist = meta != null ? meta.artist : job.artist;
+                        if (meta != null) { job.title = title; job.artist = artist; job.album = meta.album; job.cover = meta.cover; }
                         String base = safeName(artist != null && !artist.isEmpty() ? artist + " - " + title : title);
                         runOnUiThread(() -> {
                             stemsProgress.setProgress(10);
                             stemsStatusTv.setText("队列第 " + qn + "/" + qTotal + " 首「" + songName + "」：解密完成，上传并 AI 分轨中…");
                             refreshRow(job);
                         });
-                        jid = uploadJobFile("/stems", decryptedTmp, base + "." + r.format, fields);
+                        jid = uploadJobFile("/stems", decryptedTmp, base + "." + decFmt, fields);
                     } else {
                         runOnUiThread(() -> stemsStatusTv.setText("队列第 " + qn + "/" + qTotal + " 首「" + songName + "」：上传中，AI 分轨…"));
                         jid = uploadJob("/stems", job.uri, job.name, fields);
@@ -2883,11 +2895,8 @@ public class MainActivity extends Activity {
                 audio[i] ^= (byte) box[(box[jj] + box[(box[jj] + jj) & 0xFF]) & 0xFF];
             }
             String fmt = AudioCheck.sniff(audio);
-            // Audio Vivid 三维声：文件完好但没解码器，提前说清，不当损坏报
-            if ("av3a".equals(fmt)
-                    || (h.meta.format != null
-                        && "av3a".equals(h.meta.format.toLowerCase(Locale.ROOT))))
-                return AudioCheck.AV3A_MSG;
+            // Audio Vivid 三维声：v1.6.0 起本地解码（Av3aDecoder），不当损坏报
+            if ("av3a".equals(fmt)) return null;
             if (fmt.isEmpty())
                 return "解密出的不是音频数据，文件已损坏";
             long actualMs = (("mp3".equals(fmt) || "aac".equals(fmt) || "ogg".equals(fmt))
@@ -3002,10 +3011,7 @@ public class MainActivity extends Activity {
                 for (int i = 0; i < n; i++) head[i] ^= ks[i & 0xFF];
                 byte[] exact = n == head.length ? head : java.util.Arrays.copyOf(head, n);
                 String fmt = AudioCheck.sniff(exact);
-                if ("av3a".equals(fmt) || (h.meta.format != null
-                        && "av3a".equals(h.meta.format.toLowerCase(Locale.ROOT)))) {
-                    pr.problem = AudioCheck.AV3A_MSG; return pr;
-                }
+                if ("av3a".equals(fmt)) { pr.format = "av3a"; return pr; }
                 if (fmt.isEmpty()) { pr.problem = "解密出的不是音频数据，文件已损坏"; return pr; }
                 pr.format = fmt;
                 return pr;
@@ -3037,9 +3043,7 @@ public class MainActivity extends Activity {
             Result r = new Result();
             r.meta = h.meta;
             String fmt = AudioCheck.sniff(java.util.Arrays.copyOf(headCap, headLen));
-            if ("av3a".equals(fmt) || (h.meta.format != null
-                    && "av3a".equals(h.meta.format.toLowerCase(Locale.ROOT))))
-                throw new Exception(AudioCheck.AV3A_MSG);
+            // av3a 内芯原样返回，调用方走 Av3aDecoder 本地解码成 wav
             if (fmt.isEmpty())
                 fmt = h.meta.format == null ? "" : h.meta.format.toLowerCase(Locale.ROOT);
             r.format = fmt;
