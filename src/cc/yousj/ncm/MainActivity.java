@@ -807,7 +807,9 @@ public class MainActivity extends Activity {
             ? j.msg + "\n（点这里看全文，可复制）" : j.msg);
         j.stateTv.setTextColor(j.state == 2 ? GREEN : j.state == 3 ? RED : j.state == 1 ? AMBER : MUTED);
         if (j.saveBtn != null && !j.saving) {
-            j.saveBtn.setVisibility(j.state == 2 && !j.saved ? View.VISIBLE : View.GONE);
+            // 已保存也留按钮：二次转换/再次保存同名覆盖旧文件
+            j.saveBtn.setVisibility(j.state == 2 ? View.VISIBLE : View.GONE);
+            if (j.state == 2) btnReady(j.saveBtn, j.saved ? "覆盖保存" : "保存");
         }
         if (j.cover != null) {
             try {
@@ -843,12 +845,19 @@ public class MainActivity extends Activity {
             if (j.badReason != null) { badCount++; continue; } // 坏文件转换前就拦下
             if (j.state != 2) todo.add(j);
         }
+        // 二次转换：全部已转换时再点开始转换 = 全部重新转换，
+        // 保存时同名覆盖第一次的文件（封面歌手标签照样嵌齐）
+        boolean reconvert = false;
+        if (todo.isEmpty() && !jobs.isEmpty() && badCount < jobs.size()) {
+            for (Job j : jobs) if (j.badReason == null) todo.add(j);
+            reconvert = !todo.isEmpty();
+        }
         if (todo.isEmpty()) {
             toast(jobs.isEmpty() ? "先选文件"
-                : badCount > 0 ? "剩下的 " + badCount + " 个文件已损坏，已跳过，建议删除后重新下载"
-                : "都转换完了");
+                : "剩下的 " + badCount + " 个文件已损坏，已跳过，建议删除后重新下载");
             return;
         }
+        if (reconvert) toast("二次转换 " + todo.size() + " 首，保存时覆盖第一次的文件");
         running = true;
         pickBtn.setEnabled(false); startBtn.setEnabled(false);
         startBtn.setText("转换中…");
@@ -1016,7 +1025,7 @@ public class MainActivity extends Activity {
     }
 
     void saveOne(Job j) {
-        if (j.saved || j.saving) return;
+        if (j.saving) return; // 已保存可再次保存，同名覆盖
         if (j.tmpResult == null) { toast("还没有可保存的结果，先转换"); return; }
         j.saving = true;
         btnBusy(j.saveBtn, "保存中…");
@@ -1030,7 +1039,7 @@ public class MainActivity extends Activity {
                 j.saved = true; j.msg = "已保存 · 点开播放";
                 runOnUiThread(() -> {
                     j.saving = false;
-                    btnReady(j.saveBtn, "已保存");
+                    btnReady(j.saveBtn, "覆盖保存");
                     refreshRow(j); toast("已保存 " + n + " 个文件到 " + outDirDisplay());
                 });
             } catch (Exception e) {
@@ -1082,7 +1091,7 @@ public class MainActivity extends Activity {
     void saveAll() {
         if (saveAllRunning) { toast("正在全部保存，稍等一下"); return; }
         List<Job> todo = new ArrayList<>();
-        for (Job j : jobs) if (j.state == 2 && !j.saved && !j.saving) todo.add(j);
+        for (Job j : jobs) if (j.state == 2 && !j.saving) todo.add(j); // 已保存的也覆盖重存
         if (todo.isEmpty()) { toast("没有待保存的"); return; }
         saveAllRunning = true;
         btnBusy(saveAllBtn, "保存中 0/" + todo.size());
@@ -1117,7 +1126,7 @@ public class MainActivity extends Activity {
                 j.saving = false;
                 final int okNow = ok;
                 runOnUiThread(() -> {
-                    if (j.saved) { btnReady(j.saveBtn, "已保存"); refreshRow(j); }
+                    if (j.saved) { btnReady(j.saveBtn, "覆盖保存"); refreshRow(j); }
                     saveAllBtn.setText("保存中 " + okNow + "/" + todo.size());
                 });
             }
@@ -1125,8 +1134,8 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> {
                 saveAllRunning = false;
                 boolean allDone = okF == todo.size();
-                btnReady(saveAllBtn, allDone ? "全部已保存" : "全部保存到输出目录");
-                if (allDone) saveAllBtn.setEnabled(false);
+                btnReady(saveAllBtn, "全部保存到输出目录");
+                saveAllBtn.setEnabled(true);
                 statusTv.setText("已保存 " + okF + "/" + todo.size() + " 到 " + outDirDisplay()
                     + (errF == null ? "" : "，失败原因：" + errF + "（失败行可点重试）"));
                 toast(allDone ? "全部保存好了（" + okF + " 首）"
@@ -1149,6 +1158,23 @@ public class MainActivity extends Activity {
         }
         String rootId = DocumentsContract.getTreeDocumentId(tree);
         Uri rootDoc = DocumentsContract.buildDocumentUriUsingTree(tree, rootId);
+        // 二次转换覆盖：先删输出目录里同名旧文件，否则 createDocument
+        // 会生成「歌名 (1).mp3」副本，旧文件还留着没封面那份
+        try {
+            Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, rootId);
+            try (Cursor c = getContentResolver().query(children,
+                    new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                        DocumentsContract.Document.COLUMN_DISPLAY_NAME},
+                    null, null, null)) {
+                if (c != null) while (c.moveToNext()) {
+                    if (name.equals(c.getString(1))) {
+                        Uri old = DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0));
+                        try { DocumentsContract.deleteDocument(getContentResolver(), old); }
+                        catch (Exception ignored) {}
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
         Uri created = DocumentsContract.createDocument(
             getContentResolver(), rootDoc, mimeOf(name), name);
         if (created == null) throw new Exception("在输出目录建不了文件");
@@ -1162,6 +1188,14 @@ public class MainActivity extends Activity {
 
     Uri saveFileToDownloads(String name, File src, BytesCb cb) throws Exception {
         if (Build.VERSION.SDK_INT >= 29) {
+            // 二次转换覆盖：先删 Download/Yousj音乐转换器 里同名旧文件，
+            // 否则 MediaStore insert 会生成「歌名 (1).mp3」副本
+            try {
+                getContentResolver().delete(MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    MediaStore.Downloads.DISPLAY_NAME + "=? AND "
+                        + MediaStore.Downloads.RELATIVE_PATH + " LIKE ?",
+                    new String[]{name, Environment.DIRECTORY_DOWNLOADS + "/Yousj音乐转换器%"});
+            } catch (Exception ignored) {}
             ContentValues cv = new ContentValues();
             cv.put(MediaStore.Downloads.DISPLAY_NAME, name);
             cv.put(MediaStore.Downloads.MIME_TYPE, mimeOf(name));
