@@ -22,10 +22,10 @@ PW="$(sudo -n cat /root/signing/pass.txt | tr -d '\r\n')"
 sudo -n env QEMU_LD_PREFIX="$QEMU_LD_PREFIX" JAVA_HOME="$JAVA_HOME" PATH="$PATH" \
   "$BT/apksigner" sign --ks /root/signing/yousj-release.jks --ks-key-alias yousj \
   --ks-pass "pass:$PW" --key-pass "pass:$PW" \
-  --out YousjNCM-v1.6.8.apk out/app-aligned.apk
+  --out YousjNCM-v1.6.9.apk out/app-aligned.apk
 unset PW
-sudo -n chown "$(id -un)" YousjNCM-v1.6.8.apk
-"$BT/apksigner" verify --print-certs YousjNCM-v1.6.8.apk | grep -i 'SHA-256'
-"$BT/aapt2" dump badging YousjNCM-v1.6.8.apk | head -2
-ls -l YousjNCM-v1.6.8.apk
-sha256sum YousjNCM-v1.6.8.apk
+sudo -n chown "$(id -un)" YousjNCM-v1.6.9.apk
+"$BT/apksigner" verify --print-certs YousjNCM-v1.6.9.apk | grep -i 'SHA-256'
+"$BT/aapt2" dump badging YousjNCM-v1.6.9.apk | head -2
+ls -l YousjNCM-v1.6.9.apk
+sha256sum YousjNCM-v1.6.9.apk
