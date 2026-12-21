@@ -73,9 +73,20 @@ final class EncryptedAudio {
      * ncm 内芯是三维声 av3a 时直接本地解码成 wav；裸 av3a m4a 同理。
      * metaOut 非空时回填 ncm 元信息（title/artist/cover/durationMs）。
      */
+    /** 本线程最近一次 decryptAny 的内芯是不是三维声 av3a。 */
+    static final ThreadLocal<Boolean> lastWasAv3a = new ThreadLocal<>();
+
     static String decryptAny(Context ctx, Uri uri, String name, File out,
                              MainActivity.Ncm.Meta[] metaOut,
                              Av3aDecoder.Progress cb) throws Exception {
+        return decryptAny(ctx, uri, name, out, metaOut, cb, null);
+    }
+
+    static String decryptAny(Context ctx, Uri uri, String name, File out,
+                             MainActivity.Ncm.Meta[] metaOut,
+                             Av3aDecoder.Progress cb,
+                             Av3aDecoder.StreamReady ready) throws Exception {
+        lastWasAv3a.set(false);
         String ext = extOf(name);
         File tmpIn = new File(ctx.getCacheDir(), "enc_in_" + System.nanoTime() + ".bin");
         try {
@@ -86,8 +97,10 @@ final class EncryptedAudio {
                 }
                 if (metaOut != null && metaOut.length > 0) metaOut[0] = r.meta;
                 if ("av3a".equals(r.format)) {
+                    lastWasAv3a.set(true);
                     if (cb != null) cb.onProgress(0, "三维声解码中 0%");
-                    Av3aDecoder.decode(ctx, tmpIn, out, cb);
+                    File wav = Av3aDecoder.decodeToCache(ctx, tmpIn, cb, ready);
+                    copy(wav, out);
                     return "wav";
                 }
                 copy(tmpIn, out);
@@ -111,8 +124,10 @@ final class EncryptedAudio {
             }
             byte[] exact = hn == head.length ? head : java.util.Arrays.copyOf(head, hn);
             if ("av3a".equals(AudioCheck.sniff(exact))) {
+                lastWasAv3a.set(true);
                 if (cb != null) cb.onProgress(0, "三维声解码中 0%");
-                Av3aDecoder.decode(ctx, tmpIn, out, cb);
+                File wav = Av3aDecoder.decodeToCache(ctx, tmpIn, cb, ready);
+                copy(wav, out);
                 return "wav";
             }
             throw new Exception("不是认识的加密格式：" + name);

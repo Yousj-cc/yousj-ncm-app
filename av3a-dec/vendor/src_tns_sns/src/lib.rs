@@ -899,16 +899,46 @@ pub fn lpc_gain_at(weighted: &[f64; LSF_ORDER + 1], theta: f64) -> f64 {
     1.0 / re.hypot(im)
 }
 
+/// cos/sin table for angles k*pi/512 (k=0..1024), built once.
+/// SNS evaluates gains at theta_m=(2m+1)*pi/512 with 17 taps, so
+/// every tap angle i*theta_m is an exact multiple of pi/512 and
+/// hits this table. The direct form did 17*256 f64 cos+sin pairs
+/// per channel-frame (~640M trig pairs per song) and dominated
+/// decode time on phones; table lookup is bit-close (same angles,
+/// f64 table) and removes the trig entirely.
+fn trig_table() -> &'static [(f64, f64); 1024] {
+    use std::sync::OnceLock;
+    static T: OnceLock<[(f64, f64); 1024]> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = [(0.0f64, 0.0f64); 1024];
+        for (k, e) in t.iter_mut().enumerate() {
+            let a = k as f64 * std::f64::consts::PI / 512.0;
+            *e = (a.cos(), a.sin());
+        }
+        t
+    })
+}
+
 /// The 256 raw LPC gains of 7.11.3.4. The standard rotates the
 /// weighted LPC by `i * pi / 512` and takes a 512-point FFT; that is
 /// exactly evaluating A_w at theta_m = (2m+1) pi / 512, m = 0..256,
 /// which is what is computed here directly (17 taps x 256 points is
 /// cheaper than an FFT and avoids a transform dependency).
 pub fn lpc_raw_gains(weighted: &[f64; LSF_ORDER + 1]) -> [f64; SNS_RAW_GAIN_POINTS] {
+    let tab = trig_table();
     let mut gains = [0.0; SNS_RAW_GAIN_POINTS];
     for (m, g) in gains.iter_mut().enumerate() {
-        let theta = (2 * m + 1) as f64 * std::f64::consts::PI / 512.0;
-        *g = lpc_gain_at(weighted, theta);
+        // theta_m = (2m+1)*pi/512; tap i angle index = i*(2m+1) mod 1024
+        let step = 2 * m + 1;
+        let (mut re, mut im) = (0.0f64, 0.0f64);
+        let mut idx = 0usize;
+        for &coef in weighted.iter() {
+            let (c, sn) = tab[idx & 1023];
+            re += coef * c;
+            im -= coef * sn;
+            idx += step;
+        }
+        *g = 1.0 / re.hypot(im);
     }
     gains
 }

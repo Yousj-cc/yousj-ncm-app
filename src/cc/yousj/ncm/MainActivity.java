@@ -893,17 +893,21 @@ public class MainActivity extends Activity {
                 try {
                     // 转换后验证没通过会自动重试一次，源文件本身坏的不重试
                     // 各平台加密格式/三维声服务器没解码器，强制本地解密/解码
-                    boolean forceLocal = EncryptedAudio.isEncrypted(j.name)
-                        || "av3a".equals(j.fmt);
+                    // MP3/FLAC 等本地没编码器的格式走云端；加密/三维声
+                    // 先本地解密/解码（走缓存）再上传普通音频转码，
+                    // 不再像旧版选 MP3 实际拿到 M4A。
                     try {
                         if (j.isVideo) extractVideoOne(j);
-                        else if ((convertEnhance || mode >= 3) && !forceLocal) convertCloudOne(j, mode);
+                        else if (convertEnhance || mode >= 3) convertCloudOne(j, mode);
                         else convertOne(j, mode);
                     } catch (Exception first) {
-                        if (j.badReason != null) throw first;
+                        // 只有验证没通过才重试；解码/网络失败重试只会
+                        // 整首重解一遍（旧版转换等 10 分钟的元凶之一）
+                        String fm = first.getMessage();
+                        if (j.badReason != null || fm == null || !fm.contains("验证")) throw first;
                         runOnUiThread(() -> { j.msg = "验证没通过，自动重试中"; refreshRow(j); });
                         if (j.isVideo) extractVideoOne(j);
-                        else if ((convertEnhance || mode >= 3) && !forceLocal) convertCloudOne(j, mode);
+                        else if (convertEnhance || mode >= 3) convertCloudOne(j, mode);
                         else convertOne(j, mode);
                     }
                     j.state = 2; j.msg = "完成 · 已验证可播 · 待保存"
@@ -1030,7 +1034,21 @@ public class MainActivity extends Activity {
             File resDir = new File(getCacheDir(), "results");
             if (!resDir.exists()) resDir.mkdirs();
             String outExt; File rf;
-            if (mode == 0) {
+            boolean wasAv3a = Boolean.TRUE.equals(EncryptedAudio.lastWasAv3a.get())
+                || "av3a".equals(j.fmt);
+            if (mode == 0 && wasAv3a) {
+                // 普通播放器没有 av3a 解码器、播不了三维声原文件；
+                // 原格式转换默认出普通 M4A（嵌封面标签），哪都能播
+                outExt = "m4a";
+                tmpOut = new File(getCacheDir(), "out_" + System.nanoTime() + ".m4a");
+                runOnUiThread(() -> { j.msg = "三维声转普通 M4A 中（普通播放器可播）"; refreshRow(j); });
+                Transcoder.toM4a(tmpIn, tmpOut);
+                String outName0 = base + ".m4a";
+                rf = new File(resDir, System.nanoTime() + "_" + outName0);
+                copyFile(tmpOut, rf);
+                j.outName = outName0;
+                j.verifyNote = "三维声已转普通 M4A，普通播放器可播";
+            } else if (mode == 0) {
                 outExt = srcFmt == null || srcFmt.isEmpty() ? extOf(j.name) : srcFmt;
                 String outName0 = base + "." + outExt;
                 rf = new File(resDir, System.nanoTime() + "_" + outName0);
@@ -1054,7 +1072,9 @@ public class MainActivity extends Activity {
                 rf.delete();
                 throw new Exception("转换后验证没通过：" + post.reason);
             }
-            j.verifyNote = post.note;
+            if (post.note != null)
+                j.verifyNote = j.verifyNote == null ? post.note
+                    : j.verifyNote + " · " + post.note;
             j.tmpResult = rf;
             j.saved = false; j.outUri = null;
         } finally {
@@ -2128,8 +2148,40 @@ public class MainActivity extends Activity {
         Map<String, String> fields = new LinkedHashMap<>();
         fields.put("format", fmt);
         fields.put("enhance", convertEnhance ? "1" : "0");
-        runOnUiThread(() -> { j.msg = "上传云端转换中"; refreshRow(j); });
-        String jid = uploadJob("/convert", j.uri, j.name, fields);
+        String jid;
+        boolean needLocal = EncryptedAudio.isEncrypted(j.name)
+            || "av3a".equals(j.fmt) || "av3a".equals(pre.format)
+            || j.name.toLowerCase(Locale.ROOT).endsWith(".ncm");
+        if (needLocal) {
+            // 加密/三维声服务器解不了：先本地解密/解码成普通音频
+            // （三维声走缓存 WAV，约 48MB 上传，文案说清），再云端
+            // 转成选的 MP3/FLAC 等普通格式，普通播放器可播
+            File decTmp = new File(getCacheDir(), "cloud_in_" + System.nanoTime() + ".bin");
+            try {
+                Ncm.Meta[] metaOut = new Ncm.Meta[1];
+                String decFmt = EncryptedAudio.decryptAny(this, j.uri, j.name, decTmp, metaOut,
+                    (pct, msg) -> runOnUiThread(() -> { j.msg = msg; refreshRow(j); }));
+                Ncm.Meta m = metaOut[0];
+                if (m != null) {
+                    if (m.title != null) j.title = m.title;
+                    if (m.artist != null) j.artist = m.artist;
+                    if (m.album != null) j.album = m.album;
+                    if (m.cover != null) j.cover = m.cover;
+                    if (m.albumPic != null) j.albumPic = m.albumPic;
+                    j.metaDurationMs = m.durationMs;
+                }
+                if ((j.cover == null || j.cover.length == 0) && j.albumPic != null)
+                    j.cover = downloadCover(j.albumPic);
+                String upName = stripExt(j.name) + "." + decFmt;
+                final String fmtUp = fmt.toUpperCase(Locale.ROOT);
+                runOnUiThread(() -> { j.msg = "上传云端转 " + fmtUp
+                    + " 中（本地解码后约 " + (decTmp.length() / 1048576) + "MB）"; refreshRow(j); });
+                jid = uploadJobFile("/convert", decTmp, upName, fields);
+            } finally { decTmp.delete(); }
+        } else {
+            runOnUiThread(() -> { j.msg = "上传云端转换中"; refreshRow(j); });
+            jid = uploadJob("/convert", j.uri, j.name, fields);
+        }
         JSONObject done = pollJob(jid, (pct, msg) -> runOnUiThread(() -> {
             j.msg = msg; refreshRow(j);
         }));

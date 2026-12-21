@@ -101,7 +101,15 @@ public class PlaybackService extends Service {
     final Handler syncHandler = new Handler(Looper.getMainLooper());
     final Runnable syncTicker = new Runnable() {
         @Override public void run() {
-            if (playing) { savedPosition = getPosition(); saveState(); syncMediaState(); syncHandler.postDelayed(this, 1000); }
+            if (playing) {
+                // 三维声流式：之前 seek 到没解出区域被延后，解够了补跳
+                if (pendingSeekMs >= 0 && (streamDecodeDone
+                        || Av3aDecoder.decodedMs(streamPartFile) > pendingSeekMs + 2000)) {
+                    int target = pendingSeekMs; pendingSeekMs = -1;
+                    try { if (player != null && prepared) player.seekTo(target); } catch (Exception ignored) {}
+                }
+                savedPosition = getPosition(); saveState(); syncMediaState(); syncHandler.postDelayed(this, 1000);
+            }
         }
     };
     // 代次号：每次 playAt 自增。旧 player 的异步回调（尤其 release 后迟到的
@@ -570,7 +578,23 @@ public class PlaybackService extends Service {
                         if (!EncryptedAudio.isEncrypted(nm)
                                 && !nm.toLowerCase(Locale.ROOT).endsWith(".ncm"))
                             nm = Uri.decode(t.uri.toString());
-                        fmt = EncryptedAudio.decryptAny(this, t.uri, nm, tmpDec, metaOut, null);
+                        // 三维声流式：解出约 6 秒就先开播，后台继续解完
+                        // 进缓存；不用整首解完（旧版等几分钟还被看门狗判超时）
+                        final boolean[] streamStarted = {false};
+                        fmt = EncryptedAudio.decryptAny(this, t.uri, nm, tmpDec, metaOut, null,
+                            partWav -> {
+                                streamStarted[0] = true;
+                                streamPartFile = partWav;
+                                streamDecodeDone = false;
+                                t.isAv3a = true; t.invalid = false;
+                                syncHandler.post(() -> {
+                                    if (gen != generation) return;
+                                    startPlayer(t, Uri.fromFile(partWav), gen, autoplay,
+                                        Math.min(seekMs, 3000));
+                                    saveState();
+                                });
+                            });
+                        if (streamStarted[0]) streamDecodeDone = true;
                     } catch (Exception e) {
                         tmpDec.delete();
                         throw e;
@@ -598,6 +622,11 @@ public class PlaybackService extends Service {
                     }
                 }
                 t.invalid = false;
+                if (streamPartFile != null && streamDecodeDone) {
+                    // 已在边解边播，解码完成只更新状态，不重启播放器打断
+                    syncHandler.post(() -> { if (gen == generation) saveState(); });
+                    return;
+                }
                 final Uri playUri = Uri.fromFile(cached);
                 syncHandler.post(() -> {
                     if (gen != generation) return;
@@ -673,7 +702,7 @@ public class PlaybackService extends Service {
 
     void playAt(int i, boolean autoplay, int seekMs, boolean keepRetry) {
         if (i < 0 || i >= playlist.size()) return;
-        if (!keepRetry) { onlineRetry = 0; fallbackTried = false; }
+        if (!keepRetry) { onlineRetry = 0; fallbackTried = false; streamPartFile = null; streamDecodeDone = true; pendingSeekMs = -1; }
         index = i; error = null; prepared = false;
         loading = autoplay; buffering = false; bufferPercent = -1;
         savedPosition = seekMs;
@@ -984,7 +1013,21 @@ public class PlaybackService extends Service {
         try { return player != null && prepared ? player.getDuration() : 0; }
         catch (Exception e) { return 0; }
     }
+    // 三维声流式播放状态：part 文件还在长，seek 不能跳进没解出的区域
+    volatile File streamPartFile = null;
+    volatile boolean streamDecodeDone = true;
+    volatile int pendingSeekMs = -1;
+
     public void seekTo(int ms) {
+        if (streamPartFile != null && !streamDecodeDone) {
+            long decoded = Av3aDecoder.decodedMs(streamPartFile);
+            if (ms > decoded - 2000) {
+                // 先记下，等解到够了由 sync 循环补跳；界面不卡死
+                pendingSeekMs = ms;
+                return;
+            }
+        }
+        pendingSeekMs = -1;
         savedPosition = ms;
         try { if (player != null && prepared) player.seekTo(ms); } catch (Exception ignored) {}
         saveState();

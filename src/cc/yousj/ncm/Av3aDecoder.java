@@ -20,13 +20,16 @@ import java.util.zip.ZipInputStream;
  * 神经网络权重表转录自公开标准 T/AI 109.3-2023 附录 B（assets 里
  * av3a-tables.zip，约 96KB，首次使用解到 filesDir）。
  * v5 质量（真文件 They Don't Care About Us 实测）：60-90 秒频带差 0.79
- * 个百分点、包络相关 0.9996；沙箱 4 线程整首约 60 秒，手机多核同量级。
+ * 个百分点、包络相关 0.9996；v1.6.6 优化后沙箱整首约 38 秒（1.5 核限额）、首段 1.5 秒音频约 0.4 秒出，手机多核流式先播。
  * 输出 44.1kHz 16bit 立体声 WAV。
  */
 final class Av3aDecoder {
     private Av3aDecoder() {}
 
     interface Progress { void onProgress(int pct, String msg); }
+
+    /** 流式就绪回调：WAV 已解出约 6 秒、文件还在继续长，播放器可先开播。 */
+    interface StreamReady { void onReady(File partWav); }
 
     private static final String TABLES_VER = "av3a-tables-v5";
 
@@ -70,8 +73,51 @@ final class Av3aDecoder {
         f.delete();
     }
 
-    /** av3a MP4 文件 -> 立体声 WAV。失败抛人话 Exception。 */
+    /**
+     * av3a -> 立体声 WAV，按内容哈希缓存（播放/转换共用，解过一次
+     * 再播/再转不重解）。v1.6.6 起解码器流式写 WAV：header 全长先写、
+     * PCM 边解边追加，解出约 6 秒就回调 onReady 让播放器先出声，
+     * 不用整首解完（旧版整首解完才播，手机上几分钟、还会被加载
+     * 看门狗判超时，这就是「三维声播不了」）。
+     * 返回缓存里的完整 WAV 文件。
+     */
+    static File decodeToCache(Context ctx, File inAv3a, Progress cb,
+                              StreamReady ready) throws Exception {
+        File dir = new File(ctx.getCacheDir(), "av3a-cache");
+        if (!dir.exists()) dir.mkdirs();
+        String hash = sha256Hex(inAv3a);
+        File wav = new File(dir, hash + ".wav");
+        if (isCompleteWav(wav)) {
+            wav.setLastModified(System.currentTimeMillis());
+            if (cb != null) cb.onProgress(100, "三维声已缓存，直接用");
+            return wav;
+        }
+        File part = new File(dir, hash + ".part");
+        part.delete();
+        decodeProcess(ctx, inAv3a, part, cb, ready);
+        if (!isCompleteWav(part)) {
+            part.delete();
+            throw new Exception("三维声解码没解完整，点重试");
+        }
+        wav.delete();
+        if (!part.renameTo(wav)) {
+            // 播放器正开着 .part 时 rename 一般没问题；不行就拷贝
+            copyFile(part, wav);
+            part.delete();
+        }
+        pruneCache(dir, wav);
+        return wav;
+    }
+
+    /** av3a MP4 文件 -> 立体声 WAV 写到 out（走缓存）。 */
     static void decode(Context ctx, File inAv3a, File outWav, Progress cb) throws Exception {
+        File cached = decodeToCache(ctx, inAv3a, cb, null);
+        if (!cached.getAbsolutePath().equals(outWav.getAbsolutePath()))
+            copyFile(cached, outWav);
+    }
+
+    private static void decodeProcess(Context ctx, File inAv3a, File outWav,
+                                      Progress cb, StreamReady ready) throws Exception {
         File tables = ensureTables(ctx);
         String exe = new File(ctx.getApplicationInfo().nativeLibraryDir, "libav3adec.so")
             .getAbsolutePath();
@@ -85,20 +131,28 @@ final class Av3aDecoder {
         pb.redirectErrorStream(true);
         Process p = pb.start();
         String lastLine = "";
+        boolean readyFired = false;
+        // 约 6 秒立体声 44.1kHz 16bit = 6*44100*4 字节，先出声再说
+        final long readyBytes = 44 + 6L * 44100 * 4;
         try (BufferedReader br = new BufferedReader(
                 new InputStreamReader(p.getInputStream(), "UTF-8"))) {
             String line;
             while ((line = br.readLine()) != null) {
                 lastLine = line;
-                if (cb != null && line.startsWith("progress ")) {
-                    // progress done/total elapsed=..s
-                    try {
-                        String[] parts = line.split("[ /]");
-                        int done = Integer.parseInt(parts[1]);
-                        int total = Integer.parseInt(parts[2]);
-                        if (total > 0) cb.onProgress(done * 100 / total,
-                            "三维声解码中 " + (done * 100 / total) + "%");
-                    } catch (Exception ignored) {}
+                if (line.startsWith("progress ")) {
+                    if (!readyFired && ready != null && outWav.length() >= readyBytes) {
+                        readyFired = true;
+                        try { ready.onReady(outWav); } catch (Exception ignored) {}
+                    }
+                    if (cb != null) {
+                        try {
+                            String[] parts = line.split("[ /]");
+                            int done = Integer.parseInt(parts[1]);
+                            int total = Integer.parseInt(parts[2]);
+                            if (total > 0) cb.onProgress(done * 100 / total,
+                                "三维声解码中 " + (done * 100 / total) + "%");
+                        } catch (Exception ignored) {}
+                    }
                 }
             }
         }
@@ -109,4 +163,70 @@ final class Av3aDecoder {
                 + (lastLine.isEmpty() ? "" : "：" + lastLine));
         }
     }
+
+    /** WAV header 里声明的数据长度与文件实际长度一致才算解完整。 */
+    static boolean isCompleteWav(File f) {
+        try {
+            if (f == null || !f.exists() || f.length() < 44) return false;
+            byte[] h = new byte[44];
+            try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+                int n = 0;
+                while (n < 44) {
+                    int r = in.read(h, n, 44 - n);
+                    if (r <= 0) return false;
+                    n += r;
+                }
+            }
+            if (h[0] != 'R' || h[1] != 'I' || h[2] != 'F' || h[3] != 'F') return false;
+            long dataLen = (h[40] & 0xffL) | ((h[41] & 0xffL) << 8)
+                | ((h[42] & 0xffL) << 16) | ((h[43] & 0xffL) << 24);
+            return f.length() >= 44 + dataLen;
+        } catch (Exception e) { return false; }
+    }
+
+    /** 已解出的毫秒数（流式播放 seek 护栏用），读不到返回 0。 */
+    static long decodedMs(File partWav) {
+        long len = partWav == null ? 0 : partWav.length();
+        if (len <= 44) return 0;
+        return (len - 44) * 1000L / (44100L * 4);
+    }
+
+    private static String sha256Hex(File f) throws Exception {
+        java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+        try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+            byte[] buf = new byte[262144];
+            int n;
+            while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (byte b : md.digest()) sb.append(String.format("%02x", b));
+        return sb.toString();
+    }
+
+    private static void copyFile(File a, File b) throws Exception {
+        try (java.io.FileInputStream in = new java.io.FileInputStream(a);
+             FileOutputStream os = new FileOutputStream(b)) {
+            byte[] buf = new byte[262144];
+            int n;
+            while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+        }
+    }
+
+    /** 缓存只留最近 6 首 / 约 400MB，老的删掉。 */
+    private static void pruneCache(File dir, File keep) {
+        try {
+            File[] fs = dir.listFiles((d, name) -> name.endsWith(".wav"));
+            if (fs == null) return;
+            java.util.Arrays.sort(fs, (a, b) ->
+                Long.compare(b.lastModified(), a.lastModified()));
+            long total = 0;
+            for (int i = 0; i < fs.length; i++) {
+                total += fs[i].length();
+                if ((i >= 6 || total > 400L * 1024 * 1024)
+                        && !fs[i].getAbsolutePath().equals(keep.getAbsolutePath()))
+                    fs[i].delete();
+            }
+        } catch (Exception ignored) {}
+    }
+
 }

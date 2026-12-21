@@ -16,9 +16,9 @@ fn rng(seed: &mut u64) -> f64 {
 fn bench(kind: WindowKind, iters: usize) -> f64 {
     // seconds per channel-frame
     let mut seed = 0xfeed_face_cafe_f00du64;
-    let coeffs: Vec<f64> = (0..FRAME_SAMPLES).map(|_| rng(&mut seed)).collect();
+    let coeffs: Vec<f32> = (0..FRAME_SAMPLES).map(|_| rng(&mut seed) as f32).collect();
     let mut dec = OlaDecoder::new();
-    let mut out = [0.0f64; FRAME_SAMPLES];
+    let mut out = [0.0f32; FRAME_SAMPLES];
     // warm-up
     for _ in 0..200 {
         dec.process_frame(kind, black_box(&coeffs), &mut out);

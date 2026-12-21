@@ -74,10 +74,10 @@ impl WindowKind {
 }
 
 /// Sine window of length `2m`: w[n] = sin(pi (n + 1/2) / (2m)).
-pub fn sine_window(m: usize) -> Vec<f64> {
+pub fn sine_window(m: usize) -> Vec<f32> {
     let n2 = 2 * m;
     (0..n2)
-        .map(|n| (std::f64::consts::PI * (n as f64 + 0.5) / n2 as f64).sin())
+        .map(|n| (std::f32::consts::PI * (n as f32 + 0.5) / n2 as f32).sin())
         .collect()
 }
 
@@ -92,7 +92,7 @@ pub fn sine_window(m: usize) -> Vec<f64> {
 ///
 /// For `WindowKind::Short` this returns the 256-sample short sine window;
 /// short frames are handled block-wise in [`OlaDecoder`].
-pub fn window(kind: WindowKind) -> Vec<f64> {
+pub fn window(kind: WindowKind) -> Vec<f32> {
     match kind {
         WindowKind::Long => sine_window(LONG_COEFFS),
         WindowKind::Short => sine_window(SHORT_COEFFS),
@@ -100,7 +100,7 @@ pub fn window(kind: WindowKind) -> Vec<f64> {
             let long = sine_window(LONG_COEFFS);
             let short = sine_window(SHORT_COEFFS);
             let flat = SHORT_OFFSET; // 448
-            let mut w = vec![0.0f64; 2 * FRAME_SAMPLES];
+            let mut w = vec![0.0f32; 2 * FRAME_SAMPLES];
             if kind == WindowKind::Start {
                 w[..FRAME_SAMPLES].copy_from_slice(&long[..FRAME_SAMPLES]);
                 for v in &mut w[FRAME_SAMPLES..FRAME_SAMPLES + flat] {
@@ -128,12 +128,12 @@ pub fn window(kind: WindowKind) -> Vec<f64> {
 
 #[derive(Clone, Copy, Default)]
 struct Cpx {
-    re: f64,
-    im: f64,
+    re: f32,
+    im: f32,
 }
 
 impl Cpx {
-    fn new(re: f64, im: f64) -> Self {
+    fn new(re: f32, im: f32) -> Self {
         Cpx { re, im }
     }
     fn mul(self, o: Cpx) -> Cpx {
@@ -176,7 +176,7 @@ impl FftPlan {
         while len <= n {
             tw_off.push(tw.len());
             for k in 0..len / 2 {
-                let ang = sign * 2.0 * std::f64::consts::PI * k as f64 / len as f64;
+                let ang = sign * 2.0 * std::f32::consts::PI * k as f32 / len as f32;
                 tw.push(Cpx::new(ang.cos(), ang.sin()));
             }
             len <<= 1;
@@ -222,16 +222,16 @@ struct TransformPlan {
 impl TransformPlan {
     /// Inverse transform plan (see module docs for the derivation).
     fn imdct(m: usize) -> Self {
-        let a = 0.5 + m as f64 / 2.0;
+        let a = 0.5 + m as f32 / 2.0;
         let pre = (0..m)
             .map(|k| {
-                let ph = std::f64::consts::PI * a * k as f64 / m as f64;
+                let ph = std::f32::consts::PI * a * k as f32 / m as f32;
                 Cpx::new(ph.cos(), ph.sin())
             })
             .collect();
         let post = (0..2 * m)
             .map(|n| {
-                let ph = std::f64::consts::PI * (n as f64 + a) / (2.0 * m as f64);
+                let ph = std::f32::consts::PI * (n as f32 + a) / (2.0 * m as f32);
                 Cpx::new(ph.cos(), ph.sin())
             })
             .collect();
@@ -249,16 +249,16 @@ impl TransformPlan {
     ///            sum_n u[n] exp(i pi n (k+1/2)/M) }, and the inner sum is a
     /// length-2M DFT with positive exponent of u[n] exp(i pi n/(2M)).
     fn mdct(m: usize) -> Self {
-        let a = 0.5 + m as f64 / 2.0;
+        let a = 0.5 + m as f32 / 2.0;
         let pre = (0..2 * m)
             .map(|n| {
-                let ph = std::f64::consts::PI * n as f64 / (2.0 * m as f64);
+                let ph = std::f32::consts::PI * n as f32 / (2.0 * m as f32);
                 Cpx::new(ph.cos(), ph.sin())
             })
             .collect();
         let post = (0..m)
             .map(|k| {
-                let ph = std::f64::consts::PI * a * (k as f64 + 0.5) / m as f64;
+                let ph = std::f32::consts::PI * a * (k as f32 + 0.5) / m as f32;
                 Cpx::new(ph.cos(), ph.sin())
             })
             .collect();
@@ -271,7 +271,7 @@ impl TransformPlan {
         }
     }
 
-    fn run_imdct(&mut self, coeffs: &[f64], out: &mut [f64]) {
+    fn run_imdct(&mut self, coeffs: &[f32], out: &mut [f32]) {
         debug_assert_eq!(coeffs.len(), self.m);
         debug_assert_eq!(out.len(), 2 * self.m);
         for v in self.scratch.iter_mut() {
@@ -283,7 +283,7 @@ impl TransformPlan {
         // Disjoint borrows: run FFT on a taken scratch buffer.
         let mut buf = std::mem::take(&mut self.scratch);
         self.fft.run(&mut buf);
-        let scale = 2.0 / self.m as f64;
+        let scale = 2.0 / self.m as f32;
         for (n, slot) in out.iter_mut().enumerate() {
             // Re{ post[n] * buf[n] }
             *slot = scale * (self.post[n].re * buf[n].re - self.post[n].im * buf[n].im);
@@ -291,7 +291,7 @@ impl TransformPlan {
         self.scratch = buf;
     }
 
-    fn run_mdct(&mut self, block: &[f64], out: &mut [f64]) {
+    fn run_mdct(&mut self, block: &[f32], out: &mut [f32]) {
         debug_assert_eq!(block.len(), 2 * self.m);
         debug_assert_eq!(out.len(), self.m);
         for (n, &x) in block.iter().enumerate() {
@@ -309,7 +309,7 @@ impl TransformPlan {
 /// Inverse MDCT: `coeffs.len()` = M (power of two), writes `2M` samples to
 /// `out` (unwindowed; apply [`window`] and overlap-add afterwards, or use
 /// [`OlaDecoder`], which caches plans and is the fast path).
-pub fn imdct(coeffs: &[f64], out: &mut [f64]) {
+pub fn imdct(coeffs: &[f32], out: &mut [f32]) {
     let m = coeffs.len();
     assert!(m.is_power_of_two() && m >= 2, "M must be a power of two >= 2");
     assert_eq!(out.len(), 2 * m, "out must hold 2M samples");
@@ -318,18 +318,18 @@ pub fn imdct(coeffs: &[f64], out: &mut [f64]) {
 
 /// Forward MDCT (analysis), mainly for tests: `block` holds `2M` already
 /// windowed samples, writes `M` coefficients.
-pub fn mdct(block: &[f64], out: &mut [f64]) {
+pub fn mdct(block: &[f32], out: &mut [f32]) {
     let m = out.len();
     assert!(m.is_power_of_two() && m >= 2, "M must be a power of two >= 2");
     assert_eq!(block.len(), 2 * m, "block must hold 2M samples");
     TransformPlan::mdct(m).run_mdct(block, out);
 }
 
-/// f32 convenience wrapper around [`imdct`] (core math stays f64; the
+/// f32 convenience wrapper around [`imdct`] (core math stays f32; the
 /// decoder pipeline can hand over f32 coefficients directly).
 pub fn imdct_f32(coeffs: &[f32], out: &mut [f32]) {
-    let c: Vec<f64> = coeffs.iter().map(|&v| v as f64).collect();
-    let mut tmp = vec![0.0f64; out.len()];
+    let c: Vec<f32> = coeffs.iter().map(|&v| v as f32).collect();
+    let mut tmp = vec![0.0f32; out.len()];
     imdct(&c, &mut tmp);
     for (o, v) in out.iter_mut().zip(tmp) {
         *o = v as f32;
@@ -343,13 +343,13 @@ pub fn imdct_f32(coeffs: &[f32], out: &mut [f32]) {
 /// Per-channel IMDCT + window + OLA state: just the 1024-sample tail of the
 /// previous synthesis buffer.
 pub struct OlaDecoder {
-    tail: [f64; FRAME_SAMPLES],
+    tail: [f32; FRAME_SAMPLES],
     long_plan: TransformPlan,
     short_plan: TransformPlan,
-    long_win: Vec<f64>,
-    start_win: Vec<f64>,
-    stop_win: Vec<f64>,
-    short_win: Vec<f64>,
+    long_win: Vec<f32>,
+    start_win: Vec<f32>,
+    stop_win: Vec<f32>,
+    short_win: Vec<f32>,
 }
 
 impl Default for OlaDecoder {
@@ -379,12 +379,12 @@ impl OlaDecoder {
     /// For short frames the layout is 8 consecutive blocks of 128
     /// coefficients in time order (i.e. after spectrum de-grouping /
     /// de-interleaving). Writes 1024 PCM samples to `out`.
-    pub fn process_frame(&mut self, kind: WindowKind, coeffs: &[f64], out: &mut [f64]) {
+    pub fn process_frame(&mut self, kind: WindowKind, coeffs: &[f32], out: &mut [f32]) {
         assert_eq!(coeffs.len(), FRAME_SAMPLES, "one frame = 1024 coefficients");
         assert_eq!(out.len(), FRAME_SAMPLES, "one frame = 1024 output samples");
         // Synthesis buffer: previous tail in the first half, new windowed
         // block(s) added on top; emit first half, keep second as new tail.
-        let mut buf = [0.0f64; 2 * FRAME_SAMPLES];
+        let mut buf = [0.0f32; 2 * FRAME_SAMPLES];
         buf[..FRAME_SAMPLES].copy_from_slice(&self.tail);
         match kind {
             WindowKind::Long | WindowKind::Start | WindowKind::Stop => {
@@ -393,14 +393,14 @@ impl OlaDecoder {
                     WindowKind::Start => &self.start_win,
                     _ => &self.stop_win,
                 };
-                let mut y = [0.0f64; 2 * FRAME_SAMPLES];
+                let mut y = [0.0f32; 2 * FRAME_SAMPLES];
                 self.long_plan.run_imdct(coeffs, &mut y);
                 for i in 0..2 * FRAME_SAMPLES {
                     buf[i] += y[i] * w[i];
                 }
             }
             WindowKind::Short => {
-                let mut y = [0.0f64; 2 * SHORT_COEFFS];
+                let mut y = [0.0f32; 2 * SHORT_COEFFS];
                 for b in 0..SHORT_BLOCKS {
                     self.short_plan.run_imdct(
                         &coeffs[b * SHORT_COEFFS..(b + 1) * SHORT_COEFFS],

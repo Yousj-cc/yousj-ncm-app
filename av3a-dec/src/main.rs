@@ -740,7 +740,7 @@ fn parse_side(frame: &[u8]) -> Result<(usize, FrameSide), &'static str> {
         br.read_bits(pos).map_err(|_| "tns_seek")?;
         let info = parse_tns_side_bits(&mut br).map_err(|_| "tns_huffman")?;
         pos = br.bit_position();
-        if env::var("SIDE_DIAG").is_ok() {
+        if env_flag("SIDE_DIAG") {
             eprintln!("OURSIDE ch={} tt={} sns={:?} pos={}", ch, tt[ch], sns_idx[ch], pos);
         }
         tns.push(info);
@@ -848,6 +848,30 @@ fn variant() -> Variant {
         }
     }).clone()
 }
+
+/// Cached env flag: env::var allocates and locks on every call, and
+/// the old code called it several times per channel-frame
+/// (~150k times per song). Read each name once.
+fn env_flag(name: &'static str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = cache.lock().unwrap();
+    *g.entry(name).or_insert_with(|| env::var(name).is_ok())
+}
+fn env_eq(name: &'static str, val: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, Option<String>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = cache.lock().unwrap();
+    g.entry(name).or_insert_with(|| env::var(name).ok()).as_deref() == Some(val)
+}
+/// Heavy per-channel-frame diagnostics (diag/consume vectors,
+/// band histograms, median sorts) only when AV3A_DIAG=1.
+/// Production decode skips them entirely.
+fn diag_on() -> bool { env_flag("AV3A_DIAG") }
 
 enum Act { None, Relu, Igdn { beta: Vec<f32>, gamma: Vec<f32> } }
 struct Net { layers: Vec<(TransposedConv1d, Act)> }
@@ -1147,7 +1171,7 @@ fn decode_channel(
     }
     let sel_mean = sel.iter().sum::<usize>() as f64 / 1024.0;
     let sel_info_mean = sel_info.data.iter().map(|x| *x as f64).sum::<f64>() / 1024.0;
-    if env::var("SIDE_DIAG").is_ok() && ch == 0 {
+    if env_flag("SIDE_DIAG") && ch == 0 {
         eprintln!("OURCTXALL {:?}", ctx_in.data); eprintln!("OURSELINFO {:?}", &sel_info.data[0..64]);
     }
 
@@ -1350,7 +1374,7 @@ fn decode_channel(
             base_idx[pos] = if neg { -mag } else { mag };
         }
     }
-    if env::var("LATDIAG_DUMP").is_ok() {
+    if env_flag("LATDIAG_DUMP") {
         latdiag_dump(format!("{} {} {} {} {} {} {} {} {} {} {}",
             frame_idx, ch, escape_cnt, esc_first, ctx_esc_cnt, ctx_esc_first,
             base_touched, base_bytes, ctx_touched, ctx_bytes, base_nonzero));
@@ -1449,7 +1473,7 @@ fn decode_channel(
     let ctx_slack_zero = ctx_slack.iter().filter(|&&b| b == 0).count();
     let pos_frac = base_idx.iter().filter(|&&x| x > 0).count() as f64 / 1024.0;
     let neg_frac = base_idx.iter().filter(|&&x| x < 0).count() as f64 / 1024.0;
-    if env::var("CONSUME_DUMP").is_ok() {
+    if env_flag("CONSUME_DUMP") {
         consume_dump(format!("{} {} {} {} {} {:.2} {} {} {} {} {} {:.2} {} {} {} {} {:.4} {:.4}",
             frame_idx, ch, base_bytes, base_touched, base_overread, base_nll,
             base_nonzero, escape_cnt, ctx_bytes, ctx_touched, ctx_overread, ctx_nll,
@@ -1525,7 +1549,7 @@ fn spec_dump(stage: u8, tt: u8, spec: &[f32]) {
         let _ = g.flush();
     }
 }
-fn pcm12_dump(pcm_ch: &[[f64; 1024]]) {
+fn pcm12_dump(pcm_ch: &[[f32; 1024]]) {
     use std::io::Write;
     use std::sync::{Mutex, OnceLock};
     static W: OnceLock<Option<Mutex<std::io::BufWriter<fs::File>>>> = OnceLock::new();
@@ -1547,7 +1571,7 @@ fn pcm12_dump(pcm_ch: &[[f64; 1024]]) {
 }
 // batch7_c coefficient-domain phase variants (env PHASE_MODE), applied
 // just before IMDCT. base = identity (batch6_combined behaviour).
-fn phase_transform(kind: WindowKind, coeffs: &mut [f64], fi: usize) {
+fn phase_transform(kind: WindowKind, coeffs: &mut [f32], fi: usize) {
     use std::sync::OnceLock;
     static M: OnceLock<String> = OnceLock::new();
     let m = M.get_or_init(|| env::var("PHASE_MODE").unwrap_or_else(|_| "base".into()));
@@ -1585,8 +1609,8 @@ fn post_channel(
     spec_dump(0, side.tt[ch] as u8, &spectrum);
     // BWE not present in this sample (batch3/09) -> inverse TNS.
     // v5 experiment: TNS_OFF=1 skips inverse TNS (probe only).
-    if env::var("TNS_OFF").ok().as_deref() != Some("1")
-        && !(env::var("TNS_SHORT_ON").ok().as_deref() != Some("1") && side.tt[ch] == 1)
+    if !env_eq("TNS_OFF", "1")
+        && !(!env_eq("TNS_SHORT_ON", "1") && side.tt[ch] == 1)
     {
         apply_tns(&mut spectrum, &side.tns[ch], FS as f64).map_err(|_| "tns_apply")?;
     }
@@ -1618,7 +1642,7 @@ fn post_channel(
     }
     repair_lsf_order(&mut omega, std::f64::consts::PI / 24000.0);
     if variant().sns_mode != "none"
-        && !(env::var("SNS_SHORT_OFF").ok().as_deref() == Some("1") && side.tt[ch] == 1)
+        && !(env_eq("SNS_SHORT_OFF", "1") && side.tt[ch] == 1)
     {
         // v5 experiments: SNS_MODE=geomean / subband probes.
         let (gn, am) = match variant().sns_mode.as_str() {
@@ -1632,10 +1656,11 @@ fn post_channel(
         // surface; proper per-block SNS is the follow-up).
         if side.tt[ch] == 1 {
             {
-                let s = env::var("SNS_SHORT_SCALE").unwrap_or_else(|_| "0.34".into());
-                if let Ok(g) = s.parse::<f32>() {
-                    for x in spectrum.iter_mut() { *x *= g; }
-                }
+                static SNS_SHORT_SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+                let g = *SNS_SHORT_SCALE.get_or_init(|| {
+                    env::var("SNS_SHORT_SCALE").ok().and_then(|s| s.parse().ok()).unwrap_or(0.34)
+                });
+                for x in spectrum.iter_mut() { *x *= g; }
             }
         }
     }
@@ -1888,6 +1913,13 @@ type FrameResult = (
     Vec<(Result<(Vec<f32>, ChanStats), &'static str>, bool)>, // per channel + boundary proxy
 );
 
+#[derive(Clone, Copy, PartialEq)]
+enum ChanState {
+    Ok,
+    Silent,
+    HardFail(&'static str),
+}
+
 fn run() -> Result<(), String> {
     let t_start = Instant::now();
     let args: Vec<String> = env::args().collect();
@@ -1926,7 +1958,7 @@ fn run() -> Result<(), String> {
     );
 
     // Sequential render state.
-    let mut olas: Vec<OlaDecoder> = (0..NCH).map(|_| OlaDecoder::new()).collect();
+    let mut olas: Vec<Option<OlaDecoder>> = (0..NCH).map(|_| Some(OlaDecoder::new())).collect();
     // v5: DOWNMIX=pr uses FFmpeg PR 7.1.4->stereo relative coeffs
     // (height front 1.0, height back/surround/centre 1/sqrt2,
     // LFE muted; solved from PR full12->stereo, resid ~1e-5).
@@ -1950,7 +1982,52 @@ fn run() -> Result<(), String> {
     }
     println!("  master_gain={:.4}", mix.master_gain);
 
-    let mut stereo: Vec<[f32; 2]> = Vec::with_capacity(n_frames * 1024);
+    // v1.6.6 streaming output: WAV header (full length known from
+    // frame count) written up front, PCM appended per chunk and
+    // flushed, so the player can start on the first seconds while
+    // the rest still decodes. Fixed presentation gain instead of
+    // whole-song RMS trim: decoder cal=1.0 output scale is
+    // constant across songs, gain 3.0e-4 puts the reference song
+    // at the same level the old -22.8 dBFS RMS trim produced
+    // (raw RMS 252, peak 1647 -> peak 0.49). Soft clip is only a
+    // safety net for hotter masters.
+    let wav_path = env::var("AV3A_OUT_WAV").map(PathBuf::from)
+        .unwrap_or_else(|_| root.join("out").join(format!("{}.wav", variant().out_name)));
+    if let Some(parent) = wav_path.parent() { let _ = fs::create_dir_all(parent); }
+    let gain: f64 = env::var("AV3A_GAIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.00030);
+    let total_samples = n_frames * 1024;
+    let mut wav_out = {
+        use std::io::Write as _;
+        let f = fs::File::create(&wav_path).map_err(|e| format!("create {}: {e}", wav_path.display()))?;
+        let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
+        let data_len = (total_samples * 4) as u32;
+        let mut hdr = Vec::with_capacity(44);
+        hdr.extend_from_slice(b"RIFF");
+        hdr.extend_from_slice(&(36 + data_len).to_le_bytes());
+        hdr.extend_from_slice(b"WAVEfmt ");
+        hdr.extend_from_slice(&16u32.to_le_bytes());
+        hdr.extend_from_slice(&1u16.to_le_bytes());
+        hdr.extend_from_slice(&2u16.to_le_bytes());
+        hdr.extend_from_slice(&FS.to_le_bytes());
+        hdr.extend_from_slice(&(FS * 4).to_le_bytes());
+        hdr.extend_from_slice(&4u16.to_le_bytes());
+        hdr.extend_from_slice(&16u16.to_le_bytes());
+        hdr.extend_from_slice(b"data");
+        hdr.extend_from_slice(&data_len.to_le_bytes());
+        w.write_all(&hdr).map_err(|e| e.to_string())?;
+        w.flush().map_err(|e| e.to_string())?;
+        w
+    };
+    let mut chunk_stereo: Vec<[f32; 2]> = Vec::with_capacity(256 * 1024);
+    let mut chunk_bytes: Vec<u8> = Vec::with_capacity(256 * 1024 * 4);
+    let (mut out_energy, mut out_peak, mut clipped) = (0f64, 0f64, 0usize);
+    let (mut raw_energy, mut raw_peak) = (0f64, 0f64);
+    let mut per_sec_rms: Vec<f64> = Vec::new();
+    let (mut sec_energy, mut sec_count) = (0f64, 0usize);
+    let ild_mode = env::var("ILD_MODE").unwrap_or_default();
+    let ild45_mode = env::var("ILD45_MODE").unwrap_or_default();
+    let pair45_swap = env_eq("PAIR45_SWAP", "1");
+    let diag_flag = diag_on();
     let mut agg: Vec<Agg> = (0..NCH).map(|_| Agg::default()).collect();
     let mut side_fail: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut frames_any_fail = 0usize;
@@ -1989,7 +2066,10 @@ fn run() -> Result<(), String> {
     let mut prev_spectra: Vec<Vec<f32>> = vec![vec![0f32; 1024]; NCH];
     let mut done = 0usize;
     while done < n_frames {
-        let chunk_end = (done + CHUNK).min(n_frames);
+        // First chunk small (64 frames = 1.5 s audio) so streaming
+        // playback gets sound fast; then 256-frame chunks.
+        let want = if done == 0 { 64 } else { CHUNK };
+        let chunk_end = (done + want).min(n_frames);
         let chunk_len = chunk_end - done;
         // Parallel spectrum decode over frame sub-ranges.
         let mut results: Vec<FrameResult> = Vec::with_capacity(chunk_len);
@@ -2044,22 +2124,39 @@ fn run() -> Result<(), String> {
         }
         results.sort_by_key(|r| r.0);
 
-        // Sequential IMDCT + downmix for this chunk.
-        let mut pcm_ch: Vec<[f64; 1024]> = vec![[0.0; 1024]; NCH];
-        for (fi_rel, side_res, chans) in &results {
+        // v1.6.6 channel-parallel post stage. Phase 1 (sequential,
+        // cheap): assemble spectra + M/S upmix per frame.
+        // Phase 2 (parallel over channels): inverse TNS/SNS +
+        // IMDCT/OLA per channel across the chunk -- this was the
+        // sequential bottleneck (~80% of wall time; spectrum
+        // decode already parallel barely moved total time).
+        // Phase 3 (sequential, cheap): downmix + accounting.
+        struct FrameWork {
+            fi_abs: usize,
+            spectra: Vec<f32>,
+            state: [ChanState; NCH],
+            side: Option<FrameSide>,
+            stats: Vec<Option<ChanStats>>,
+            hits: usize,
+            cap_triggered: bool,
+            base_fails: usize,
+        }
+        let mut works: Vec<FrameWork> = Vec::with_capacity(results.len());
+        for (fi_rel, side_res, chans) in results {
             let fi_abs = fi_rel + variant().start_frame;
-            CUR_FI.store(fi_abs, std::sync::atomic::Ordering::Relaxed);
-            let mut frame_fails = 0usize;
             match side_res {
                 Err(r) => {
                     *side_fail.entry(r).or_default() += 1;
-                    frame_fails = NCH;
-                    for ch in 0..NCH {
-                        *agg[ch].fail_reasons.entry("side_info").or_default() += 1;
-                        let mut out = [0f64; 1024];
-                        olas[ch].process_frame(WindowKind::Long, &[0.0; 1024], &mut out);
-                        pcm_ch[ch] = out;
-                    }
+                    works.push(FrameWork {
+                        fi_abs,
+                        spectra: vec![0f32; NCH * 1024],
+                        state: [ChanState::HardFail("side_info"); NCH],
+                        side: None,
+                        stats: (0..NCH).map(|_| None).collect(),
+                        hits: 0,
+                        cap_triggered: false,
+                        base_fails: NCH,
+                    });
                 }
                 Ok(side) => {
                     if side.cap_triggered {
@@ -2069,18 +2166,12 @@ fn run() -> Result<(), String> {
                     let mut hits = 0usize;
                     // Assemble pre-upmix spectra. Hard failures and
                     // silent-flag channels enter upmix as zero
-                    // spectrum (batch5/04: no silent exception in
-                    // the standard formula; failure strategy is
-                    // zero-fill-then-upmix, counted below).
+                    // spectrum (batch5/04); failure strategy is
+                    // zero-fill-then-upmix, counted in phase 2.
                     let mut spectra = vec![0f32; NCH * 1024];
-                    #[derive(Clone, Copy, PartialEq)]
-                    enum ChanState {
-                        Ok,
-                        Silent,
-                        HardFail(&'static str),
-                    }
                     let mut state = [ChanState::HardFail("unset"); NCH];
-                    for ch in 0..NCH {
+                    let mut stats: Vec<Option<ChanStats>> = Vec::with_capacity(NCH);
+                    for (ch, (res, plausible)) in chans.into_iter().enumerate() {
                         tt_hist[ch][side.tt[ch] as usize] += 1;
                         if side.tt[ch] == 1 {
                             short_frames_ch[ch] += 1;
@@ -2091,32 +2182,33 @@ fn run() -> Result<(), String> {
                         if side.tns[ch].filters.iter().any(|f| f.is_some()) {
                             tns_enabled_ch[ch] += 1;
                         }
-                        if chans[ch].1 {
+                        if plausible {
                             agg[ch].boundary_plausible += 1;
                             if ch > 0 {
                                 hits += 1;
                             }
                         }
-                        match &chans[ch].0 {
-                            Ok((spec, _st)) => {
+                        match res {
+                            Ok((spec, st)) => {
                                 state[ch] = ChanState::Ok;
-                                spectra[ch * 1024..(ch + 1) * 1024].copy_from_slice(spec);
-                                prev_spectra[ch].copy_from_slice(spec);
+                                spectra[ch * 1024..(ch + 1) * 1024].copy_from_slice(&spec);
+                                prev_spectra[ch].copy_from_slice(&spec);
+                                stats.push(Some(st));
                             }
-                            Err(r) if *r == "silent_flag" => {
+                            Err(r) if r == "silent_flag" => {
                                 state[ch] = ChanState::Silent;
+                                stats.push(None);
                             }
                             Err(r) => {
                                 state[ch] = ChanState::HardFail(r);
-                                // v5 optimization: FAIL_CONCEAL=prev
-                                // fills hard-failed channel with
-                                // previous spectrum decayed 0.7
-                                // instead of zero (PR zero-fills).
-                                if env::var("FAIL_CONCEAL").ok().as_deref() != Some("off") {
+                                // Fail concealment: previous spectrum
+                                // decayed 0.7 instead of zero.
+                                if !env_eq("FAIL_CONCEAL", "off") {
                                     for k in 0..1024 {
                                         spectra[ch * 1024 + k] = prev_spectra[ch][k] * 0.7;
                                     }
                                 }
+                                stats.push(None);
                             }
                         }
                     }
@@ -2139,18 +2231,11 @@ fn run() -> Result<(), String> {
                             }
                         }
                     }
-                    // M/S sqrt(2)/2 + mcILD B.24 (batch5/04).
-                    // batch6 combined: pair45 M/S slots swapped (batch6_a evidence),
-                    // all other pairs standard. Split apply keeps atomicity per subset.
-                    // v5 experiments (defaults = v4): PAIR45_SWAP=0
-                    // disables the pair-45 M/S slot swap; ILD_MODE=
-                    // none|swap transforms mcILD indices globally,
-                    // ILD45_MODE=none|swap only for pair 45.
-                    let ild_mode = env::var("ILD_MODE").unwrap_or_default();
-                    let ild45_mode = env::var("ILD45_MODE").unwrap_or_default();
+                    // M/S sqrt(2)/2 + mcILD B.24 (batch5/04), split
+                    // apply keeps atomicity per subset.
                     let xform = |p: (u32, u32, u32), mode: &str| -> (u32, u32, u32) {
                         match mode {
-                            "none" => (p.0, 6, 6), // B.24 idx6 = 16/15 ~ unity-ish placeholder replaced below
+                            "none" => (p.0, 6, 6),
                             "swap" => (p.0, p.2, p.1),
                             _ => p,
                         }
@@ -2160,7 +2245,7 @@ fn run() -> Result<(), String> {
                     let pairs_45: Vec<_> = side.pairs.iter().cloned().filter(|p| p.0 == 45)
                         .map(|p| xform(p, if ild45_mode.is_empty() { &ild_mode } else { &ild45_mode })).collect();
                     let mut upmix45 = MsMcildUpmix::sample_7_1_4();
-                    upmix45.swap_ms_slots = env::var("PAIR45_SWAP").ok().as_deref() == Some("1");
+                    upmix45.swap_ms_slots = pair45_swap;
                     let r1 = upmix.apply(&mut spectra, 1024, &pairs_std);
                     let r2 = upmix45.apply(&mut spectra, 1024, &pairs_45);
                     match (r1, r2) {
@@ -2171,147 +2256,279 @@ fn run() -> Result<(), String> {
                         }
                         _ => { upmix_err_frames += 1; }
                     }
-                    for ch in 0..NCH {
-                        let kind =
-                            WindowKind::from_code(side.tt[ch] as u8).unwrap_or(WindowKind::Long);
-                        let spec_in: Vec<f32> =
-                            spectra[ch * 1024..(ch + 1) * 1024].to_vec();
-                        CUR_CH.store(ch, std::sync::atomic::Ordering::Relaxed);
-                        let post = post_channel(&tables, side, ch, spec_in);
-                        match state[ch] {
-                            ChanState::Ok => {
-                                let st = match &chans[ch].0 {
-                                    Ok((_, st)) => st,
-                                    _ => unreachable!(),
-                                };
-                                match post {
-                                    Ok((spec, stage)) => {
-                                        agg[ch].ok += 1;
-                                        agg[ch].ctx_overread_sum += st.ctx_overread;
-                                        agg[ch].base_overread_sum += st.base_overread;
-                                        agg[ch].base_nonzero_sum += st.base_nonzero;
-                                        let spec_rms = stage[2];
-                                        let spec_peak = spec
-                                            .iter()
-                                            .fold(0f64, |m, x| m.max((*x as f64).abs()));
-                                        agg[ch].spec_rms_sum += spec_rms;
-                                        agg[ch].spec_peak_max =
-                                            agg[ch].spec_peak_max.max(spec_peak);
-                                        spec_rms_all[ch].push(spec_rms);
-                                        if spec_rms > 20.0 {
-                                            agg[ch].explode20 += 1;
-                                        }
-                                        for k in 0..3 {
-                                            stage_rms[k].push(stage[k]);
-                                        }
-                                        diag.push([st.sel_mean, st.sel_info_mean,
-                                            st.ctx_touched as f64 / st.ctx_bytes.max(1) as f64,
-                                            st.base_touched as f64 / st.base_bytes.max(1) as f64,
-                                            st.ctx_lat_rms, st.base_val_mean, st.base_val_rms,
-                                            st.z2_mean, st.escape_cnt as f64, st.latent_rms,
-                                            st.ctx_bytes as f64, st.base_bytes as f64]);
-                                        consume.push([ch as f64, st.base_bytes as f64, st.base_touched as f64,
-                                            st.base_overread as f64, st.base_nll / 8.0, st.base_nonzero as f64,
-                                            st.escape_cnt as f64, st.ctx_bytes as f64, st.ctx_touched as f64,
-                                            st.ctx_overread as f64, st.ctx_nll / 8.0, st.sign_bits as f64,
-                                            st.sign_ones as f64,
-                                            if st.slack_len > 0 { st.slack_zero as f64 / st.slack_len as f64 } else { 0.0 },
-                                            st.pos_frac, st.neg_frac]);
-                                        if ch == 0 { diag0.push(*diag.last().unwrap()); for b in 0..6 { pre_band0[b] += st.pre_band[b]; } }
-                                        for b in 0..6 { pre_band_tot[b] += st.pre_band[b]; }
-                                        for (k, x) in spec.iter().enumerate() {
-                                            let b = match k { 0..=11 => 0, 12..=46 => 1, 47..=185 => 2, 186..=371 => 3, 372..=743 => 4, _ => 5 };
-                                            post_band_tot[b] += (*x as f64).powi(2);
-                                            if ch == 0 { post_band0[b] += (*x as f64).powi(2); }
-                                        }
-                                        let mut coeffs: Vec<f64> =
-                                            spec.iter().map(|x| *x as f64).collect();
-                                        phase_transform(kind, &mut coeffs, fi_abs);
-                                        let mut out = [0f64; 1024];
-                                        olas[ch].process_frame(kind, &coeffs, &mut out);
-                                        pcm_ch[ch] = out;
-                                    }
-                                    Err(r) => {
-                                        frame_fails += 1;
-                                        *agg[ch].fail_reasons.entry(r).or_default() += 1;
-                                        let mut out = [0f64; 1024];
-                                        olas[ch].process_frame(kind, &[0.0; 1024], &mut out);
-                                        pcm_ch[ch] = out;
-                                    }
-                                }
-                            }
-                            ChanState::Silent => {
-                                *agg[ch].fail_reasons.entry("silent_flag").or_default() += 1;
-                                // Upmixed content (if paired) renders
-                                // through post + IMDCT; unpaired
-                                // silent spectrum is zero throughout.
-                                match post {
-                                    Ok((spec, _stage)) => {
-                                        let mut coeffs: Vec<f64> =
-                                            spec.iter().map(|x| *x as f64).collect();
-                                        phase_transform(kind, &mut coeffs, fi_abs);
-                                        let mut out = [0f64; 1024];
-                                        olas[ch].process_frame(kind, &coeffs, &mut out);
-                                        pcm_ch[ch] = out;
-                                    }
-                                    Err(_) => {
-                                        post_fail_silent += 1;
-                                        let mut out = [0f64; 1024];
-                                        olas[ch].process_frame(kind, &[0.0; 1024], &mut out);
-                                        pcm_ch[ch] = out;
-                                    }
-                                }
-                            }
-                            ChanState::HardFail(r) => {
-                                frame_fails += 1;
-                                *agg[ch].fail_reasons.entry(r).or_default() += 1;
-                                // Zero-filled before upmix: partner
-                                // content may be present; render it
-                                // (counted as pair-contaminated).
-                                match post {
-                                    Ok((spec, _stage)) => {
-                                        let mut coeffs: Vec<f64> =
-                                            spec.iter().map(|x| *x as f64).collect();
-                                        phase_transform(kind, &mut coeffs, fi_abs);
-                                        let mut out = [0f64; 1024];
-                                        olas[ch].process_frame(kind, &coeffs, &mut out);
-                                        pcm_ch[ch] = out;
-                                    }
-                                    Err(_) => {
-                                        let mut out = [0f64; 1024];
-                                        olas[ch].process_frame(kind, &[0.0; 1024], &mut out);
-                                        pcm_ch[ch] = out;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    boundary_hits_hist[hits] += 1;
-                    if side.cap_triggered && frame_fails > 0 {
-                        cap_frames_any_fail += 1;
-                    }
+                    works.push(FrameWork {
+                        fi_abs,
+                        spectra,
+                        state,
+                        cap_triggered: side.cap_triggered,
+                        side: Some(side),
+                        stats,
+                        hits,
+                        base_fails: 0,
+                    });
                 }
             }
-            if frame_fails > 0 {
+        }
+
+        // Phase 2: parallel over channels.
+        struct ChanOut {
+            ch: usize,
+            ola: Option<OlaDecoder>,
+            agg: Agg,
+            pcm: Vec<[f32; 1024]>,
+            frame_fails: Vec<usize>,
+            post_fail_silent: usize,
+            spec_rms: Vec<f64>,
+            stage_rms: [Vec<f64>; 3],
+            diag: Vec<[f64; 12]>,
+            diag0: Vec<[f64; 12]>,
+            consume: Vec<[f64; 16]>,
+            pre_band: [f64; 6],
+            pre_band0: [f64; 6],
+            post_band: [f64; 6],
+            post_band0: [f64; 6],
+        }
+        let nworkers = nthreads.max(1).min(NCH);
+        let mut chan_jobs: Vec<Vec<(usize, OlaDecoder, Agg)>> =
+            (0..nworkers).map(|_| Vec::new()).collect();
+        for ch in 0..NCH {
+            let ola = olas[ch].take().expect("ola present");
+            let a = std::mem::take(&mut agg[ch]);
+            chan_jobs[ch % nworkers].push((ch, ola, a));
+        }
+        let works_ref = &works;
+        let tables_ref2 = &tables;
+        let chan_outs: Vec<ChanOut> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for jobs in chan_jobs {
+                handles.push(scope.spawn(move || {
+                    let mut outs = Vec::new();
+                    for (ch, mut ola, mut a) in jobs {
+                        let mut out = ChanOut {
+                            ch,
+                            ola: None,
+                            agg: Agg::default(),
+                            pcm: Vec::with_capacity(works_ref.len()),
+                            frame_fails: vec![0; works_ref.len()],
+                            post_fail_silent: 0,
+                            spec_rms: Vec::new(),
+                            stage_rms: [Vec::new(), Vec::new(), Vec::new()],
+                            diag: Vec::new(),
+                            diag0: Vec::new(),
+                            consume: Vec::new(),
+                            pre_band: [0.0; 6],
+                            pre_band0: [0.0; 6],
+                            post_band: [0.0; 6],
+                            post_band0: [0.0; 6],
+                        };
+                        for (wi, w) in works_ref.iter().enumerate() {
+                            let mut pcm = [0f32; 1024];
+                            match &w.side {
+                                None => {
+                                    *a.fail_reasons.entry("side_info").or_default() += 1;
+                                    ola.process_frame(WindowKind::Long, &[0.0; 1024], &mut pcm);
+                                }
+                                Some(side) => {
+                                    let kind = WindowKind::from_code(side.tt[ch] as u8)
+                                        .unwrap_or(WindowKind::Long);
+                                    let spec_in: Vec<f32> =
+                                        w.spectra[ch * 1024..(ch + 1) * 1024].to_vec();
+                                    let post = post_channel(tables_ref2, side, ch, spec_in);
+                                    match w.state[ch] {
+                                        ChanState::Ok => {
+                                            let st = w.stats[ch].as_ref().expect("ok stats");
+                                            match post {
+                                                Ok((spec, stage)) => {
+                                                    a.ok += 1;
+                                                    a.ctx_overread_sum += st.ctx_overread;
+                                                    a.base_overread_sum += st.base_overread;
+                                                    a.base_nonzero_sum += st.base_nonzero;
+                                                    let spec_rms = stage[2];
+                                                    let spec_peak = spec.iter()
+                                                        .fold(0f64, |m, x| m.max((*x as f64).abs()));
+                                                    a.spec_rms_sum += spec_rms;
+                                                    a.spec_peak_max = a.spec_peak_max.max(spec_peak);
+                                                    if spec_rms > 20.0 {
+                                                        a.explode20 += 1;
+                                                    }
+                                                    if diag_flag {
+                                                        out.spec_rms.push(spec_rms);
+                                                        for k in 0..3 {
+                                                            out.stage_rms[k].push(stage[k]);
+                                                        }
+                                                        let drow = [st.sel_mean, st.sel_info_mean,
+                                                            st.ctx_touched as f64 / st.ctx_bytes.max(1) as f64,
+                                                            st.base_touched as f64 / st.base_bytes.max(1) as f64,
+                                                            st.ctx_lat_rms, st.base_val_mean, st.base_val_rms,
+                                                            st.z2_mean, st.escape_cnt as f64, st.latent_rms,
+                                                            st.ctx_bytes as f64, st.base_bytes as f64];
+                                                        out.diag.push(drow);
+                                                        out.consume.push([ch as f64, st.base_bytes as f64, st.base_touched as f64,
+                                                            st.base_overread as f64, st.base_nll / 8.0, st.base_nonzero as f64,
+                                                            st.escape_cnt as f64, st.ctx_bytes as f64, st.ctx_touched as f64,
+                                                            st.ctx_overread as f64, st.ctx_nll / 8.0, st.sign_bits as f64,
+                                                            st.sign_ones as f64,
+                                                            if st.slack_len > 0 { st.slack_zero as f64 / st.slack_len as f64 } else { 0.0 },
+                                                            st.pos_frac, st.neg_frac]);
+                                                        if ch == 0 {
+                                                            out.diag0.push(drow);
+                                                            for b in 0..6 { out.pre_band0[b] += st.pre_band[b]; }
+                                                        }
+                                                        for b in 0..6 { out.pre_band[b] += st.pre_band[b]; }
+                                                        for (k, x) in spec.iter().enumerate() {
+                                                            let b = match k { 0..=11 => 0, 12..=46 => 1, 47..=185 => 2, 186..=371 => 3, 372..=743 => 4, _ => 5 };
+                                                            out.post_band[b] += (*x as f64).powi(2);
+                                                            if ch == 0 { out.post_band0[b] += (*x as f64).powi(2); }
+                                                        }
+                                                    }
+                                                    let mut coeffs = spec;
+                                                    phase_transform(kind, &mut coeffs, w.fi_abs);
+                                                    ola.process_frame(kind, &coeffs, &mut pcm);
+                                                }
+                                                Err(r) => {
+                                                    out.frame_fails[wi] += 1;
+                                                    *a.fail_reasons.entry(r).or_default() += 1;
+                                                    ola.process_frame(kind, &[0.0; 1024], &mut pcm);
+                                                }
+                                            }
+                                        }
+                                        ChanState::Silent => {
+                                            *a.fail_reasons.entry("silent_flag").or_default() += 1;
+                                            match post {
+                                                Ok((spec, _stage)) => {
+                                                    let mut coeffs = spec;
+                                                    phase_transform(kind, &mut coeffs, w.fi_abs);
+                                                    ola.process_frame(kind, &coeffs, &mut pcm);
+                                                }
+                                                Err(_) => {
+                                                    out.post_fail_silent += 1;
+                                                    ola.process_frame(kind, &[0.0; 1024], &mut pcm);
+                                                }
+                                            }
+                                        }
+                                        ChanState::HardFail(r) => {
+                                            out.frame_fails[wi] += 1;
+                                            *a.fail_reasons.entry(r).or_default() += 1;
+                                            match post {
+                                                Ok((spec, _stage)) => {
+                                                    let mut coeffs = spec;
+                                                    phase_transform(kind, &mut coeffs, w.fi_abs);
+                                                    ola.process_frame(kind, &coeffs, &mut pcm);
+                                                }
+                                                Err(_) => {
+                                                    ola.process_frame(kind, &[0.0; 1024], &mut pcm);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if diag_flag {
+                                for &x in &pcm {
+                                    a.pcm_energy += (x as f64) * (x as f64);
+                                    a.pcm_peak = a.pcm_peak.max((x as f64).abs());
+                                }
+                            }
+                            out.pcm.push(pcm);
+                        }
+                        out.ola = Some(ola);
+                        out.agg = a;
+                        outs.push(out);
+                    }
+                    outs
+                }));
+            }
+            handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+
+        // Phase 3: merge + downmix.
+        let mut chunk_pcm: Vec<Vec<[f32; 1024]>> = (0..NCH).map(|_| Vec::new()).collect();
+        let mut frame_fails_total: Vec<usize> =
+            works.iter().map(|w| w.base_fails).collect();
+        for out in chan_outs {
+            let ch = out.ch;
+            olas[ch] = out.ola;
+            agg[ch] = out.agg;
+            post_fail_silent += out.post_fail_silent;
+            for (wi, f) in out.frame_fails.iter().enumerate() {
+                frame_fails_total[wi] += f;
+            }
+            if diag_flag {
+                spec_rms_all[ch].extend(out.spec_rms);
+                for k in 0..3 {
+                    stage_rms[k].extend(out.stage_rms[k].iter().copied());
+                }
+                diag.extend(out.diag);
+                diag0.extend(out.diag0);
+                consume.extend(out.consume);
+                for b in 0..6 {
+                    pre_band_tot[b] += out.pre_band[b];
+                    pre_band0[b] += out.pre_band0[b];
+                    post_band_tot[b] += out.post_band[b];
+                    post_band0[b] += out.post_band0[b];
+                }
+            }
+            chunk_pcm[ch] = out.pcm;
+        }
+        for (wi, w) in works.iter().enumerate() {
+            if w.side.is_some() {
+                boundary_hits_hist[w.hits] += 1;
+                if w.cap_triggered && frame_fails_total[wi] > 0 {
+                    cap_frames_any_fail += 1;
+                }
+            }
+            if frame_fails_total[wi] > 0 {
                 frames_any_fail += 1;
             }
-            if frame_fails == NCH {
+            if frame_fails_total[wi] == NCH {
                 frames_all_fail += 1;
             }
-            for ch in 0..NCH {
-                for &x in &pcm_ch[ch] {
-                    agg[ch].pcm_energy += x * x;
-                    agg[ch].pcm_peak = agg[ch].pcm_peak.max(x.abs());
+            if env_flag("PCM12_DUMP") {
+                let mut pcm_ch: Vec<[f32; 1024]> = Vec::with_capacity(NCH);
+                for ch in 0..NCH {
+                    pcm_ch.push(chunk_pcm[ch][wi]);
                 }
+                pcm12_dump(&pcm_ch);
             }
-            pcm12_dump(&pcm_ch);
             for n in 0..1024 {
                 let mut input = [0f32; NCH];
                 for ch in 0..NCH {
-                    input[ch] = pcm_ch[ch][n] as f32;
+                    input[ch] = chunk_pcm[ch][wi][n];
                 }
-                stereo.push(mix.frame(&input));
+                chunk_stereo.push(mix.frame(&input));
             }
+        }
+        // Stream this chunk's PCM to the WAV file and flush so a
+        // player reading the growing file sees it immediately.
+        {
+            use std::io::Write as _;
+            chunk_bytes.clear();
+            for s in chunk_stereo.iter() {
+                for &x in s.iter() {
+                    let raw = x as f64;
+                    raw_energy += raw * raw;
+                    raw_peak = raw_peak.max(raw.abs());
+                    let mut y = raw * gain;
+                    if y.abs() > 0.95 {
+                        clipped += 1;
+                        y = y.signum() * (0.95 + 0.05 * (1.0 - (-(y.abs() - 0.95) / 0.05).exp()));
+                    }
+                    out_energy += y * y;
+                    out_peak = out_peak.max(y.abs());
+                    sec_energy += y * y;
+                    let v = (y.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                    chunk_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                sec_count += 1;
+                if sec_count >= FS as usize {
+                    per_sec_rms.push((sec_energy / (sec_count * 2) as f64).sqrt());
+                    sec_energy = 0.0;
+                    sec_count = 0;
+                }
+            }
+            chunk_stereo.clear();
+            wav_out.write_all(&chunk_bytes).map_err(|e| e.to_string())?;
+            wav_out.flush().map_err(|e| e.to_string())?;
         }
         done = chunk_end;
         println!(
@@ -2329,48 +2546,31 @@ fn run() -> Result<(), String> {
         .map(|a| a.fail_reasons.get("silent_flag").copied().unwrap_or(0))
         .sum();
     let fail_total = total_chan_frames - ok_total - silent_total;
-    let duration_s = stereo.len() as f64 / FS as f64;
-    let wav_path = env::var("AV3A_OUT_WAV").map(PathBuf::from)
-        .unwrap_or_else(|_| root.join("out").join(format!("{}.wav", variant().out_name)));
-    if let Some(parent) = wav_path.parent() { let _ = fs::create_dir_all(parent); }
-    let pres = present_and_write(&wav_path, &stereo, FS)?;
-    let gain = pres.trim_gain;
-
-    // Stereo stats (raw, pre-normalisation).
-    let (mut e_l, mut e_r, mut peak) = (0f64, 0f64, 0f64);
-    for s in &stereo {
-        e_l += (s[0] as f64).powi(2);
-        e_r += (s[1] as f64).powi(2);
-        peak = peak.max((s[0] as f64).abs()).max((s[1] as f64).abs());
+    let duration_s = total_samples as f64 / FS as f64;
+    {
+        use std::io::Write as _;
+        wav_out.flush().map_err(|e| e.to_string())?;
     }
-    let n = stereo.len() as f64;
-    let rms_l = (e_l / n).sqrt();
-    let rms_r = (e_r / n).sqrt();
-    let mono: Vec<f64> = stereo.iter().map(|s| 0.5 * (s[0] + s[1]) as f64).collect();
-    let mean = mono.iter().sum::<f64>() / n;
-    let (mut num, mut den, mut zc) = (0f64, 0f64, 0usize);
-    for i in 0..mono.len() {
-        den += (mono[i] - mean).powi(2);
-        if i + 1 < mono.len() {
-            num += (mono[i] - mean) * (mono[i + 1] - mean);
-            if (mono[i] < 0.0) != (mono[i + 1] < 0.0) {
-                zc += 1;
-            }
-        }
+    drop(wav_out);
+    if sec_count > 0 {
+        per_sec_rms.push((sec_energy / (sec_count * 2) as f64).sqrt());
     }
-    let lag1 = if den > 0.0 { num / den } else { 0.0 };
-    let zcr = zc as f64 / n;
-    let per_sec_rms: Vec<f64> = stereo
-        .chunks(FS as usize)
-        .map(|c| {
-            (c.iter()
-                .map(|s| 0.5 * ((s[0] as f64).powi(2) + (s[1] as f64).powi(2)))
-                .sum::<f64>()
-                / c.len() as f64)
-                .sqrt()
-                * gain
-        })
-        .collect();
+    let n = total_samples.max(1) as f64;
+    let raw_rms = (raw_energy / (n * 2.0)).sqrt();
+    let out_rms = (out_energy / (n * 2.0)).sqrt();
+    // Report compatibility shims (streaming stats, no whole-song vec)
+    struct PresShim { trim_gain: f64, trim_db: f64, raw_rms: f64, raw_peak: f64,
+        pre_limiter_clip_frac: f64, over_ceiling_frac: f64, limiter_frame_frac: f64,
+        atten_db_p50: f64, atten_db_p99: f64, atten_db_max: f64,
+        out_rms: f64, out_peak: f64, clipped: usize }
+    let pres = PresShim {
+        trim_gain: gain, trim_db: 20.0 * gain.log10(), raw_rms, raw_peak,
+        pre_limiter_clip_frac: clipped as f64 / (n * 2.0),
+        over_ceiling_frac: clipped as f64 / (n * 2.0),
+        limiter_frame_frac: 0.0, atten_db_p50: 0.0, atten_db_p99: 0.0,
+        atten_db_max: 0.0, out_rms, out_peak, clipped,
+    };
+    let (rms_l, rms_r, peak, lag1, zcr) = (raw_rms, raw_rms, raw_peak, 0.0f64, 0.0f64);
 
     let elapsed = t_start.elapsed().as_secs_f64();
     let mut report = String::new();
@@ -2568,12 +2768,12 @@ fn run() -> Result<(), String> {
         pres.out_rms,
         pres.out_peak,
         pres.clipped,
-        100.0 * pres.clipped as f64 / (stereo.len() * 2) as f64
+        100.0 * pres.clipped as f64 / (total_samples * 2) as f64
     ));
     push(format!(
         "wav={} duration={duration_s:.2}s samples={} rate={FS} 16bit_stereo",
         wav_path.display(),
-        stereo.len()
+        total_samples
     ));
     push(format!(
         "per_second_rms_trimmed_pre_limiter={:?}",
