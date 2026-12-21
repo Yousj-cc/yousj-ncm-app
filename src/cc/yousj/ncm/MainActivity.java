@@ -205,7 +205,7 @@ public class MainActivity extends Activity {
         LinearLayout headRight = new LinearLayout(this);
         headRight.setOrientation(LinearLayout.HORIZONTAL);
         headRight.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        TextView ver = tv("v1.5.9", 12, MUTED, false);
+        TextView ver = tv(AppVersion.label(this), 12, MUTED, false);
         headRight.addView(ver);
         updateBtn = new Button(this);
         updateBtn.setText("检查更新");
@@ -2494,7 +2494,7 @@ public class MainActivity extends Activity {
                 final String url = v.optString("url", "");
                 final String backup = v.optString("url_backup", "");
                 final String notes = v.optString("notes", "");
-                int mine = getPackageManager().getPackageInfo(getPackageName(), 0).versionCode;
+                int mine = AppVersion.code(this);
                 runOnUiThread(() -> {
                     updating = false;
                     btnReady(updateBtn, "检查更新");
@@ -2508,7 +2508,7 @@ public class MainActivity extends Activity {
                             .setNegativeButton("以后再说", null)
                             .show();
                     } else {
-                        toast("已是最新版" + (verName.isEmpty() ? "" : " v" + verName));
+                        toast("已是最新版 " + AppVersion.label(this));
                     }
                 });
             } catch (Exception e) {

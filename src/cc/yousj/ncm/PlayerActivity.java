@@ -262,7 +262,7 @@ public class PlayerActivity extends Activity {
         brandBox.setOrientation(LinearLayout.VERTICAL);
         brandBox.setPadding(dp(10), 0, 0, 0);
         brandBox.addView(tv("Yousj 播放器", 15, INK, true));
-        brandBox.addView(tv("v1.5.9 · 本地 / 在线 · NCM 直接播 · MP4", 11, MUTED, false));
+        brandBox.addView(tv(AppVersion.label(this) + " · 本地 / 在线 · NCM 直接播 · MP4", 11, MUTED, false));
         head.addView(brandBox, new LinearLayout.LayoutParams(0, -2, 1f));
         Button addBtn = pillBtn("＋ 添加文件", INK);
         addBtn.setOnClickListener(v -> pickFiles());
@@ -568,7 +568,7 @@ public class PlayerActivity extends Activity {
         listBox.setPadding(0, dp(6), 0, dp(6));
         root.addView(listBox, mt(12));
 
-        TextView foot = tv("后台播放时通知栏可暂停 / 切歌 · Yousj 播放器 v1.5.9", 12, MUTED, false);
+        TextView foot = tv("后台播放时通知栏可暂停 / 切歌 · Yousj 播放器 " + AppVersion.label(this), 12, MUTED, false);
         foot.setGravity(Gravity.CENTER);
         root.addView(foot, mt(26));
 
@@ -817,7 +817,7 @@ public class PlayerActivity extends Activity {
         try {
             c = (HttpURLConnection) new URL(url).openConnection();
             c.setConnectTimeout(10000); c.setReadTimeout(20000);
-            c.setRequestProperty("User-Agent", "YousjNCM/1.5.5 (yousj.cc)");
+            c.setRequestProperty("User-Agent", AppVersion.userAgent(this));
             if (c.getResponseCode() != 200) return null;
             return decodeCover(readAll(c.getInputStream()));
         } catch (Exception e) { return null; }
@@ -998,7 +998,7 @@ public class PlayerActivity extends Activity {
         try {
             c = (HttpURLConnection) new URL(url).openConnection();
             c.setConnectTimeout(15000); c.setReadTimeout(30000);
-            c.setRequestProperty("User-Agent", "YousjNCM/1.5.5 (yousj.cc)");
+            c.setRequestProperty("User-Agent", AppVersion.userAgent(this));
             if (c.getResponseCode() != 200) return null;
             return new String(readAll(c.getInputStream()), StandardCharsets.UTF_8);
         } catch (Exception e) { return null; }
@@ -1663,7 +1663,7 @@ public class PlayerActivity extends Activity {
             c = (HttpURLConnection) new URL(url).openConnection();
             c.setDoOutput(true);
             c.setConnectTimeout(15000); c.setReadTimeout(30000);
-            c.setRequestProperty("User-Agent", "YousjNCM/1.5.5 (yousj.cc)");
+            c.setRequestProperty("User-Agent", AppVersion.userAgent(this));
             c.setRequestProperty("Referer", "https://music.163.com/");
             c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
             try (OutputStream os = c.getOutputStream()) {
@@ -1722,7 +1722,7 @@ public class PlayerActivity extends Activity {
                     c.setDoOutput(true);
                     c.setConnectTimeout(20000); c.setReadTimeout(60000);
                     c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-                    c.setRequestProperty("User-Agent", "YousjNCM/1.5.5 (yousj.cc)");
+                    c.setRequestProperty("User-Agent", AppVersion.userAgent(this));
                     try (OutputStream os = c.getOutputStream()) {
                         os.write(req.toString().getBytes(StandardCharsets.UTF_8));
                     }
@@ -2520,7 +2520,7 @@ public class PlayerActivity extends Activity {
         brandBox.setOrientation(LinearLayout.VERTICAL);
         brandBox.setPadding(dp(10), 0, 0, 0);
         brandBox.addView(tv("Yousj 播放器 · 在线版", 15, INK, true));
-        brandBox.addView(tv("v1.5.9 · 搜歌 / 歌手 / 专辑 / 歌单", 11, MUTED, false));
+        brandBox.addView(tv(AppVersion.label(this) + " · 搜歌 / 歌手 / 专辑 / 歌单", 11, MUTED, false));
         head.addView(brandBox, new LinearLayout.LayoutParams(0, -2, 1f));
         Button backLocal = pillBtn("本地版", INK);
         backLocal.setOnClickListener(v -> setOnlineMode(false));
@@ -2804,7 +2804,7 @@ public class PlayerActivity extends Activity {
             c = (HttpURLConnection) new URL(url).openConnection();
             c.setConnectTimeout(15000);
             c.setReadTimeout(45000);
-            c.setRequestProperty("User-Agent", "YousjNCM/1.5.5 (yousj.cc)");
+            c.setRequestProperty("User-Agent", AppVersion.userAgent(this));
             int code = c.getResponseCode();
             String body = new String(readAll(code >= 200 && code < 300
                 ? c.getInputStream() : c.getErrorStream()), StandardCharsets.UTF_8);
@@ -3488,7 +3488,7 @@ public class PlayerActivity extends Activity {
         conn.setConnectTimeout(20000);
         conn.setReadTimeout(60000);
         conn.setInstanceFollowRedirects(true);
-        conn.setRequestProperty("User-Agent", "YousjNCM/1.5.5 (yousj.cc)");
+        conn.setRequestProperty("User-Agent", AppVersion.userAgent(this));
         int code = conn.getResponseCode();
         if (code < 200 || code >= 300)
             throw new Exception("服务器返回 " + code + "，这首可能暂时下不了");

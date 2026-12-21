@@ -750,7 +750,7 @@ public class PlaybackService extends Service {
             String scheme = playUri.getScheme();
             if ("http".equals(scheme) || "https".equals(scheme)) {
                 java.util.Map<String, String> headers = new java.util.HashMap<>();
-                headers.put("User-Agent", "YousjNCM/1.5.9 (yousj.cc)");
+                headers.put("User-Agent", AppVersion.userAgent(this));
                 mp.setDataSource(this, playUri, headers);
             } else {
                 mp.setDataSource(this, playUri);

@@ -118,7 +118,7 @@ public final class ImageCache {
             catch (Exception ignored) { data = null; }
         }
         if (data == null) {
-            data = fetch(url);
+            data = fetch(ctx, url);
             if (data != null && f != null) {
                 try (FileOutputStream o = new FileOutputStream(f)) { o.write(data); }
                 catch (Exception ignored) {}
@@ -145,14 +145,14 @@ public final class ImageCache {
         } catch (Exception ignored) {}
     }
 
-    static byte[] fetch(String url) {
+    static byte[] fetch(Context ctx, String url) {
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL(url).openConnection();
             c.setConnectTimeout(12000);
             c.setReadTimeout(20000);
             c.setInstanceFollowRedirects(true);
-            c.setRequestProperty("User-Agent", "YousjNCM/1.5.5 (yousj.cc)");
+            c.setRequestProperty("User-Agent", AppVersion.userAgent(ctx));
             if (c.getResponseCode() != 200) return null;
             return readAll(c.getInputStream());
         } catch (Exception e) { return null; }
