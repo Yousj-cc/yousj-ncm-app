@@ -311,7 +311,7 @@ public class MainActivity extends Activity {
         pageConvert.addView(info, marginTop(14));
 
         // 格式选择（跟电脑版一样齐全，3 列网格不挤）
-        pageConvert.addView(sectionLabel("输出格式"), marginTop(18));
+        pageConvert.addView(sectionLabel("转换输出格式（只管转换）"), marginTop(18));
         String[] chipSubs = {"MP3/FLAC直出","无损","AAC","320k","无损","带封面视频","Vorbis","192k","VP9视频"};
         for (int r = 0; r < 3; r++) {
             LinearLayout chips = new LinearLayout(this);
@@ -321,7 +321,7 @@ public class MainActivity extends Activity {
                 Button c = new Button(this);
                 c.setText(CONVERT_FMTS[idx] + "\n" + chipSubs[idx]);
                 c.setTextSize(13.5f); c.setAllCaps(false);
-                c.setOnClickListener(v -> { if (running) toast("正在转换，转换完再换格式"); else { formatMode = idx; getSharedPreferences("ncm", MODE_PRIVATE).edit().putInt("format_mode", idx).apply(); refreshChips(); } });
+                c.setOnClickListener(v -> { formatMode = idx; getSharedPreferences("ncm", MODE_PRIVATE).edit().putInt("format_mode", idx).apply(); refreshChips(); if (running) toast("本批已在转换中，格式改动下一批生效：输出 " + CONVERT_FMTS[idx]); });
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(52), 1f);
                 if (col > 0) lp.leftMargin = dp(8);
                 chips.addView(c, lp);
@@ -456,8 +456,9 @@ public class MainActivity extends Activity {
             styleChip(c, i == formatMode);
         }
         // 开始按钮直接写清将输出什么格式，选什么给什么一目了然
-        if (startBtn != null && !running)
-            startBtn.setText("开始转换（输出 " + CONVERT_FMTS[formatMode] + "）");
+        if (startBtn != null)
+            startBtn.setText(running ? "转换中…（下一批输出 " + CONVERT_FMTS[formatMode] + "）"
+                : "开始转换（输出 " + CONVERT_FMTS[formatMode] + "）");
     }
 
 
@@ -961,7 +962,7 @@ public class MainActivity extends Activity {
                         for (File f : j.resultFiles) f.delete();
                         j.state = 0;
                     } else {
-                        j.state = 2; j.msg = "完成 · 已验证可播 · 待保存"
+                        j.state = 2; j.msg = "完成 · " + (j.outName == null ? "" : extOf(j.outName).toUpperCase(Locale.ROOT) + " · ") + "已验证可播 · 待保存"
                             + (j.verifyNote == null ? "" : "（" + j.verifyNote + "）"); ok++;
                     }
                 } catch (OutOfMemoryError e) {
@@ -1569,7 +1570,7 @@ public class MainActivity extends Activity {
         scan2.setOnClickListener(v -> scanNetease(true));
         stemsBox.addView(scan2, marginTop(8));
 
-        stemsBox.addView(sectionLabel("输出格式"), marginTop(16));
+        stemsBox.addView(sectionLabel("分轨输出格式（只管分轨，不管转换）"), marginTop(16));
         final int[] fmtHolder = {stemsFormat};
         stemsBox.addView(chipGrid(new String[]{"FLAC","WAV","MP3","M4A","MP4","OGG","OPUS","WEBM"},
             fmtHolder, v -> stemsFormat = v), marginTop(10));
@@ -2272,7 +2273,7 @@ public class MainActivity extends Activity {
             String n = files.getJSONObject(i).optString("name");
             if (n == null || n.isEmpty() || n.equals("cover.jpg")) continue;
             // 选什么给什么：服务器返回的不是所选格式就报错，绝不偷换
-            if (!fmt.equals(extOf(n)) && !n.contains("--enhanced")) {
+            if (!fmt.equals(extOf(n))) { // 增强版也必须同格式，选 MP3 只出 .mp3
                 throw new Exception("服务器返回的是 " + extOf(n).toUpperCase(Locale.ROOT)
                     + "，不是你选的 " + fmt.toUpperCase(Locale.ROOT) + "，已拦下不保存");
             }
