@@ -170,6 +170,11 @@ public class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        // 格式选择持久化：界面重建/切后台回来不许悄悄变回「原格式」
+        // （旧版选了 MP3、回来变原格式，三维声原格式默认转 M4A，
+        // 用户选 MP3 拿到 M4A 就是这么来的）
+        formatMode = getSharedPreferences("ncm", MODE_PRIVATE).getInt("format_mode", 0);
+        if (formatMode < 0 || formatMode >= CONVERT_FMTS.length) formatMode = 0;
         ScrollView scroll = new ScrollView(this);
         scrollView = scroll;
         GradientDrawable pageBg = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
@@ -314,7 +319,7 @@ public class MainActivity extends Activity {
                 Button c = new Button(this);
                 c.setText(CONVERT_FMTS[idx] + "\n" + chipSubs[idx]);
                 c.setTextSize(13.5f); c.setAllCaps(false);
-                c.setOnClickListener(v -> { if (running) toast("正在转换，转换完再换格式"); else { formatMode = idx; refreshChips(); } });
+                c.setOnClickListener(v -> { if (running) toast("正在转换，转换完再换格式"); else { formatMode = idx; getSharedPreferences("ncm", MODE_PRIVATE).edit().putInt("format_mode", idx).apply(); refreshChips(); } });
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(52), 1f);
                 if (col > 0) lp.leftMargin = dp(8);
                 chips.addView(c, lp);
@@ -353,7 +358,7 @@ public class MainActivity extends Activity {
         outDirBtn.setOnClickListener(v -> requestOutTree());
         pageConvert.addView(outDirBtn, marginTop(10));
 
-        startBtn = bigButton("开始转换", AMBER, BG);
+        startBtn = bigButton("开始转换（输出 " + CONVERT_FMTS[formatMode] + "）", AMBER, BG);
         startBtn.setOnClickListener(v -> startConvert());
         pageConvert.addView(startBtn, marginTop(16));
 
@@ -448,6 +453,9 @@ public class MainActivity extends Activity {
             Button c = chipBtns.get(i);
             styleChip(c, i == formatMode);
         }
+        // 开始按钮直接写清将输出什么格式，选什么给什么一目了然
+        if (startBtn != null && !running)
+            startBtn.setText("开始转换（输出 " + CONVERT_FMTS[formatMode] + "）");
     }
 
 
@@ -858,6 +866,20 @@ public class MainActivity extends Activity {
         startActivity(it);
     }
 
+    /** 是否走大阪服务器转换：三维声 av3a 解码已搬服务器（整首约 23 秒），
+     *  手机只上传原文件、下载所选格式成品，不再本地解码等 10 分钟。
+     *  原格式的普通 NCM 本地直出（快且原样）；原格式三维声服务器转
+     *  普通 M4A（原文件普通播放器播不了，界面明说）。QQ/酷狗/酷我
+     *  服务器解不了，本地解密后再按格式决定。 */
+    boolean useServerConvert(Job j, int mode) {
+        if (convertEnhance || mode >= 3) return true;
+        boolean isNcm = j.name.toLowerCase(Locale.ROOT).endsWith(".ncm");
+        boolean isAv3a = "av3a".equals(j.fmt);
+        if (isAv3a) return true;
+        if (isNcm && mode != 0) return true;
+        return false;
+    }
+
     void startConvert() {
         if (running) { toast("正在转换，稍等一下"); return; }
         List<Job> todo = new ArrayList<>();
@@ -898,7 +920,7 @@ public class MainActivity extends Activity {
                     // 不再像旧版选 MP3 实际拿到 M4A。
                     try {
                         if (j.isVideo) extractVideoOne(j);
-                        else if (convertEnhance || mode >= 3) convertCloudOne(j, mode);
+                        else if (useServerConvert(j, mode)) convertCloudOne(j, mode);
                         else convertOne(j, mode);
                     } catch (Exception first) {
                         // 只有验证没通过才重试；解码/网络失败重试只会
@@ -907,7 +929,7 @@ public class MainActivity extends Activity {
                         if (j.badReason != null || fm == null || !fm.contains("验证")) throw first;
                         runOnUiThread(() -> { j.msg = "验证没通过，自动重试中"; refreshRow(j); });
                         if (j.isVideo) extractVideoOne(j);
-                        else if (convertEnhance || mode >= 3) convertCloudOne(j, mode);
+                        else if (useServerConvert(j, mode)) convertCloudOne(j, mode);
                         else convertOne(j, mode);
                     }
                     j.state = 2; j.msg = "完成 · 已验证可播 · 待保存"
@@ -931,7 +953,7 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> {
                 running = false;
                 pickBtn.setEnabled(true); startBtn.setEnabled(true);
-                startBtn.setText("开始转换");
+                startBtn.setText("开始转换（输出 " + CONVERT_FMTS[formatMode] + "）");
                 progress.setVisibility(View.GONE);
                 statusTv.setText("转换完成 " + okF + "/" + total + "。不会自动保存，点每行「保存」存单个，或点「全部保存到输出目录」。");
                 btnReady(saveAllBtn, "全部保存到输出目录");
@@ -2128,15 +2150,13 @@ public class MainActivity extends Activity {
     }
 
     void convertCloudOne(Job j, int mode) throws Exception {
+        // 选什么格式就给什么格式：原格式只有三维声会走到这里
+        // （普通播放器播不了 av3a 原文件，明说转普通 M4A）
         String fmt;
-        if (mode == 1) fmt = "wav";
+        if (mode == 0) fmt = "m4a";
+        else if (mode == 1) fmt = "wav";
         else if (mode == 2) fmt = "m4a";
-        else if (mode >= 3) fmt = CONVERT_FMTS[mode].toLowerCase(Locale.ROOT);
-        else {
-            fmt = "mp3";
-            if (j.fmt != null && !j.fmt.isEmpty()) fmt = j.fmt.toLowerCase(Locale.ROOT);
-            else if ("flac".equals(extOf(j.name))) fmt = "flac";
-        }
+        else fmt = CONVERT_FMTS[mode].toLowerCase(Locale.ROOT);
         // 云端转换前同样先验源文件，坏文件不上传
         AudioCheck.Result pre = AudioCheck.checkUri(this, j.uri, j.name);
         if (!pre.ok) {
@@ -2149,13 +2169,10 @@ public class MainActivity extends Activity {
         fields.put("format", fmt);
         fields.put("enhance", convertEnhance ? "1" : "0");
         String jid;
-        boolean needLocal = EncryptedAudio.isEncrypted(j.name)
-            || "av3a".equals(j.fmt) || "av3a".equals(pre.format)
-            || j.name.toLowerCase(Locale.ROOT).endsWith(".ncm");
+        // 只有 QQ/酷狗/酷我服务器解不了、要先本地解密；
+        // NCM（含三维声 av3a）原文件直传大阪，服务器解密+解码+转码
+        boolean needLocal = EncryptedAudio.isEncrypted(j.name);
         if (needLocal) {
-            // 加密/三维声服务器解不了：先本地解密/解码成普通音频
-            // （三维声走缓存 WAV，约 48MB 上传，文案说清），再云端
-            // 转成选的 MP3/FLAC 等普通格式，普通播放器可播
             File decTmp = new File(getCacheDir(), "cloud_in_" + System.nanoTime() + ".bin");
             try {
                 Ncm.Meta[] metaOut = new Ncm.Meta[1];
@@ -2174,13 +2191,21 @@ public class MainActivity extends Activity {
                     j.cover = downloadCover(j.albumPic);
                 String upName = stripExt(j.name) + "." + decFmt;
                 final String fmtUp = fmt.toUpperCase(Locale.ROOT);
-                runOnUiThread(() -> { j.msg = "上传云端转 " + fmtUp
-                    + " 中（本地解码后约 " + (decTmp.length() / 1048576) + "MB）"; refreshRow(j); });
-                jid = uploadJobFile("/convert", decTmp, upName, fields);
+                final long upTotal = decTmp.length();
+                jid = uploadJobFile("/convert", decTmp, upName, fields,
+                    (got, total) -> runOnUiThread(() -> {
+                        j.msg = "上传中 " + (upTotal > 0 ? got * 100 / upTotal : 0)
+                            + "%（转 " + fmtUp + "）"; refreshRow(j); }));
             } finally { decTmp.delete(); }
         } else {
-            runOnUiThread(() -> { j.msg = "上传云端转换中"; refreshRow(j); });
-            jid = uploadJob("/convert", j.uri, j.name, fields);
+            final String fmtUp = fmt.toUpperCase(Locale.ROOT);
+            final boolean av3a = "av3a".equals(j.fmt) || "av3a".equals(pre.format)
+                || j.name.toLowerCase(Locale.ROOT).endsWith(".ncm");
+            jid = uploadJob("/convert", j.uri, j.name, fields,
+                (got, total) -> runOnUiThread(() -> {
+                    j.msg = "上传原文件 " + (j.size > 0 ? got * 100 / j.size : 0) + "%"
+                        + (av3a ? "（三维声在服务器解码转 " + fmtUp + "）" : "（转 " + fmtUp + "）");
+                    refreshRow(j); }));
         }
         JSONObject done = pollJob(jid, (pct, msg) -> runOnUiThread(() -> {
             j.msg = msg; refreshRow(j);
@@ -2191,13 +2216,19 @@ public class MainActivity extends Activity {
         for (int i = 0; i < files.length(); i++) {
             String n = files.getJSONObject(i).optString("name");
             if (n == null || n.isEmpty() || n.equals("cover.jpg")) continue;
+            // 选什么给什么：服务器返回的不是所选格式就报错，绝不偷换
+            if (!fmt.equals(extOf(n)) && !n.contains("--enhanced")) {
+                throw new Exception("服务器返回的是 " + extOf(n).toUpperCase(Locale.ROOT)
+                    + "，不是你选的 " + fmt.toUpperCase(Locale.ROOT) + "，已拦下不保存");
+            }
             File tmp = downloadJobFile(jid, n, (got, total) -> runOnUiThread(() -> {
                 j.msg = progressText("下载结果中", got, total);
                 j.stateTv.setText(j.msg); j.stateTv.setTextColor(AMBER);
             }));
             // 云端成品同样统一嵌标签封面（服务器产出不保证带）
             AudioTags.embedInPlace(tmp, extOf(n),
-                stripExt(n), j.artist, j.album, j.cover);
+                j.title != null && !j.title.isEmpty() ? j.title : stripExt(n),
+                j.artist, j.album, j.cover);
             // 云端成品下载后逐个验证，坏的删掉报错（上层自动重试一次）
             AudioCheck.Result post = AudioCheck.checkFile(tmp, false, j.metaDurationMs);
             if (!post.ok) {
@@ -2217,6 +2248,9 @@ public class MainActivity extends Activity {
     interface JobCb { void onJob(JSONObject j); }
 
     String uploadJob(String endpoint, Uri uri, String name, Map<String, String> fields) throws Exception {
+        return uploadJob(endpoint, uri, name, fields, null);
+    }
+    String uploadJob(String endpoint, Uri uri, String name, Map<String, String> fields, BytesCb cb) throws Exception {
         String boundary = "----yousj" + System.nanoTime();
         HttpURLConnection conn = (HttpURLConnection) new URL(API_BASE + endpoint).openConnection();
         conn.setConnectTimeout(30000);
@@ -2236,8 +2270,12 @@ public class MainActivity extends Activity {
                 + safeFile + "\"\r\nContent-Type: application/octet-stream\r\n\r\n").getBytes(StandardCharsets.UTF_8));
             try (InputStream is = getContentResolver().openInputStream(uri)) {
                 if (is == null) throw new Exception("读不到文件");
-                byte[] buf = new byte[65536]; int n;
-                while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
+                byte[] buf = new byte[65536]; int n; long got = 0; long lastCb = 0;
+                while ((n = is.read(buf)) > 0) {
+                    os.write(buf, 0, n); got += n;
+                    if (cb != null && got - lastCb >= 1048576) { lastCb = got; cb.onBytes(got, 0); }
+                }
+                if (cb != null) cb.onBytes(got, 0);
             }
             os.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
         }
@@ -2254,6 +2292,9 @@ public class MainActivity extends Activity {
     }
 
     String uploadJobFile(String endpoint, File file, String name, Map<String, String> fields) throws Exception {
+        return uploadJobFile(endpoint, file, name, fields, null);
+    }
+    String uploadJobFile(String endpoint, File file, String name, Map<String, String> fields, BytesCb cb) throws Exception {
         String boundary = "----yousj" + System.nanoTime();
         HttpURLConnection conn = (HttpURLConnection) new URL(API_BASE + endpoint).openConnection();
         conn.setConnectTimeout(30000);
@@ -2272,8 +2313,12 @@ public class MainActivity extends Activity {
             os.write(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\""
                 + safeFile + "\"\r\nContent-Type: application/octet-stream\r\n\r\n").getBytes(StandardCharsets.UTF_8));
             try (InputStream is = new FileInputStream(file)) {
-                byte[] buf = new byte[65536]; int n;
-                while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
+                byte[] buf = new byte[65536]; int n; long got = 0; long lastCb = 0;
+                while ((n = is.read(buf)) > 0) {
+                    os.write(buf, 0, n); got += n;
+                    if (cb != null && got - lastCb >= 1048576) { lastCb = got; cb.onBytes(got, 0); }
+                }
+                if (cb != null) cb.onBytes(got, 0);
             }
             os.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
         }
