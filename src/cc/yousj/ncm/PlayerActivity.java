@@ -264,6 +264,12 @@ public class PlayerActivity extends Activity {
         brandBox.addView(tv("Yousj 播放器", 15, INK, true));
         brandBox.addView(tv(AppVersion.label(this) + " · 本地 / 在线 · NCM 直接播 · MP4", 11, MUTED, false));
         head.addView(brandBox, new LinearLayout.LayoutParams(0, -2, 1f));
+        Button videoBtn = pillBtn("🎬 视频提取", AMBER);
+        videoBtn.setOnClickListener(v ->
+            FilePicker.pickFiles(this, REQ_PICK, new String[]{"video/*"}));
+        LinearLayout.LayoutParams vbLp = new LinearLayout.LayoutParams(-2, dp(38));
+        vbLp.rightMargin = dp(8);
+        head.addView(videoBtn, vbLp);
         Button addBtn = pillBtn("＋ 添加文件", INK);
         addBtn.setOnClickListener(v -> pickFiles());
         head.addView(addBtn, new LinearLayout.LayoutParams(-2, dp(38)));
@@ -725,6 +731,7 @@ public class PlayerActivity extends Activity {
         }
         String title = it.getStringExtra("title");
         if (title == null) title = queryName(u);
+        if (VideoAudio.isVideoName(title)) { extractVideoToPlaylist(u); return; }
         for (int i = 0; i < svc.playlist.size(); i++) {
             if (svc.playlist.get(i).uri.toString().equals(u.toString())) { svc.playAt(i); return; }
         }
@@ -744,18 +751,60 @@ public class PlayerActivity extends Activity {
         super.onActivityResult(req, res, data);
         if (req != REQ_PICK || res != RESULT_OK || data == null || svc == null) return;
         List<PlaybackService.Track> tracks = new ArrayList<>();
+        List<Uri> videos = new ArrayList<>();
         if (data.getClipData() != null) {
             for (int i = 0; i < data.getClipData().getItemCount(); i++) {
                 Uri u = data.getClipData().getItemAt(i).getUri();
                 grant(u);
-                tracks.add(new PlaybackService.Track(u, queryName(u)));
+                if (VideoAudio.isVideoName(queryName(u))) videos.add(u);
+                else tracks.add(new PlaybackService.Track(u, queryName(u)));
             }
         } else if (data.getData() != null) {
             grant(data.getData());
-            tracks.add(new PlaybackService.Track(data.getData(), queryName(data.getData())));
+            if (VideoAudio.isVideoName(queryName(data.getData()))) videos.add(data.getData());
+            else tracks.add(new PlaybackService.Track(data.getData(), queryName(data.getData())));
         }
         if (!tracks.isEmpty()) svc.addTracks(tracks, svc.current() == null);
+        for (Uri v : videos) extractVideoToPlaylist(v);
         refresh();
+    }
+
+    // 视频提取音频进播放列表：提取完嵌封面标签、直接播放，可保存到本地
+    void extractVideoToPlaylist(Uri videoUri) {
+        String name = queryName(videoUri);
+        String title = name.replaceFirst("(?i)\\.[^.]+$", "");
+        toast("正在从视频提取音频：" + title);
+        new Thread(() -> {
+            try {
+                File dir = new File(getCacheDir(), "video-audio");
+                VideoAudio.Result r = VideoAudio.extract(this, videoUri, dir,
+                    (pct, msg) -> { if (pct % 25 == 0)
+                        runOnUiThread(() -> toast(msg + " · " + title)); });
+                File out = new File(dir, title.replaceAll("[\\\\/:*?\"<>|]", "_")
+                    + "." + r.ext);
+                try (java.io.InputStream in = new java.io.FileInputStream(r.file);
+                     java.io.OutputStream os = new java.io.FileOutputStream(out)) {
+                    byte[] buf = new byte[262144]; int n;
+                    while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                }
+                r.file.delete();
+                AudioTags.embedInPlace(out, r.ext, title, null, null, r.cover);
+                PlaybackService.Track t = new PlaybackService.Track(
+                    Uri.fromFile(out), out.getName());
+                t.extractedFromVideo = true;
+                runOnUiThread(() -> {
+                    if (svc == null) return;
+                    List<PlaybackService.Track> one = new ArrayList<>();
+                    one.add(t);
+                    svc.addTracks(one, true);
+                    toast("提取完成，正在播放：" + title
+                        + (r.lossless ? "（音轨无损直出）" : "（转码提取）"));
+                    refresh();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> toast("视频提取失败：" + e.getMessage()));
+            }
+        }).start();
     }
 
     void grant(Uri u) {
@@ -3294,6 +3343,12 @@ public class PlayerActivity extends Activity {
     void updatePlayerSaveBtn() {
         if (playerSaveBtn == null) return;
         PlaybackService.Track t = svc != null ? svc.current() : null;
+        if (t != null && t.extractedFromVideo) {
+            playerSaveBtn.setVisibility(View.VISIBLE);
+            playerSaveBtn.setText("⬇ 保存到本地");
+            playerSaveBtn.setTextColor(AMBER);
+            return;
+        }
         String vid = t == null ? null : t.isOnline() ? t.videoId : t.sourceVideoId;
         if (vid == null) { playerSaveBtn.setVisibility(View.GONE); return; }
         playerSaveBtn.setVisibility(View.VISIBLE);
@@ -3337,6 +3392,7 @@ public class PlayerActivity extends Activity {
     void onPlayerSaveClicked() {
         PlaybackService.Track t = svc != null ? svc.current() : null;
         if (t == null) { toast("还没有选歌"); return; }
+        if (t.extractedFromVideo) { saveExtractedToLocal(t); return; }
         if (!t.isOnline()) {
             toast(t.sourceVideoId != null ? "这首已经保存到本地了" : "本地歌曲不用再保存");
             return;
@@ -3345,6 +3401,51 @@ public class PlayerActivity extends Activity {
         s.videoId = t.videoId; s.title = t.title; s.artist = t.artist;
         s.album = t.album; s.thumbnail = t.coverUrl;
         onSaveSongClicked(s);
+    }
+
+    // 视频提取的音频保存到 Download/Yousj音乐转换器，同名覆盖
+    void saveExtractedToLocal(PlaybackService.Track t) {
+        new Thread(() -> {
+            try {
+                File src = new File(t.uri.getPath());
+                String name = src.getName();
+                String ext = name.contains(".")
+                    ? name.substring(name.lastIndexOf('.') + 1).toLowerCase(java.util.Locale.ROOT)
+                    : "m4a";
+                String mime = "mp3".equals(ext) ? "audio/mpeg"
+                    : "ogg".equals(ext) ? "audio/ogg" : "audio/mp4";
+                android.content.ContentResolver cr = getContentResolver();
+                String rel = android.os.Environment.DIRECTORY_DOWNLOADS + "/Yousj音乐转换器";
+                // 同名旧文件先删，保证覆盖不生成副本
+                try (Cursor c = cr.query(
+                        android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                        new String[]{android.provider.MediaStore.Downloads._ID},
+                        android.provider.MediaStore.Downloads.DISPLAY_NAME + "=? AND "
+                            + android.provider.MediaStore.Downloads.RELATIVE_PATH + "=?",
+                        new String[]{name, rel + "/"}, null)) {
+                    if (c != null) while (c.moveToNext()) {
+                        cr.delete(Uri.withAppendedPath(
+                            android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                            String.valueOf(c.getLong(0))), null, null);
+                    }
+                } catch (Exception ignored) {}
+                ContentValues cv = new ContentValues();
+                cv.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name);
+                cv.put(android.provider.MediaStore.Downloads.MIME_TYPE, mime);
+                cv.put(android.provider.MediaStore.Downloads.RELATIVE_PATH, rel);
+                Uri dest = cr.insert(
+                    android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                if (dest == null) throw new Exception("创建文件失败");
+                try (java.io.InputStream in = new java.io.FileInputStream(src);
+                     java.io.OutputStream os = cr.openOutputStream(dest)) {
+                    byte[] buf = new byte[262144]; int n;
+                    while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                }
+                runOnUiThread(() -> toast("已保存到 Download/Yousj音乐转换器/" + name));
+            } catch (Exception e) {
+                runOnUiThread(() -> toast("保存失败：" + e.getMessage()));
+            }
+        }).start();
     }
 
     // 已损坏的本地歌：点行给一键删除文件 / 重新获取（在线来源）/ 只移出列表
