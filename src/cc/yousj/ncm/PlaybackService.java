@@ -107,6 +107,7 @@ public class PlaybackService extends Service {
     // onError）带着旧代次，一律丢弃，避免「明明在播却报播不了」。
     int generation = 0;
     int onlineRetry = 0; // 在线曲自动重试次数，成功/切歌清零
+    boolean fallbackTried = false; // 本地播放失败后解码转WAV兜底只试一次
     static final String CH = "yousj-player";
     static final int NOTI_ID = 7001;
     public static final String ACT_TOGGLE = "cc.yousj.ncm.TOGGLE";
@@ -634,7 +635,7 @@ public class PlaybackService extends Service {
 
     void playAt(int i, boolean autoplay, int seekMs, boolean keepRetry) {
         if (i < 0 || i >= playlist.size()) return;
-        if (!keepRetry) onlineRetry = 0;
+        if (!keepRetry) { onlineRetry = 0; fallbackTried = false; }
         index = i; error = null; prepared = false;
         loading = autoplay; buffering = false; bufferPercent = -1;
         savedPosition = seekMs;
@@ -671,6 +672,64 @@ public class PlaybackService extends Service {
         } else {
             startPlayer(t, t.uri, gen, autoplay, seekMs);
         }
+    }
+
+    // 本地播放兜底：探明音轨格式，自家 MediaCodec 解码转 WAV 再播；
+    // 转码也失败就报具体格式和原因，不只甩错误码
+    void tryFallbackDecode(final Track t, final Uri playUri, final int gen,
+                           final boolean autoplay, final int seekMs,
+                           final int what, final int extra) {
+        new Thread(() -> {
+            File tmpIn = null;
+            String mime = null;
+            try {
+                File in;
+                if ("file".equals(playUri.getScheme())) {
+                    in = new File(playUri.getPath());
+                } else {
+                    tmpIn = new File(getCacheDir(), "fb_in_" + System.nanoTime() + ".bin");
+                    try (InputStream is = getContentResolver().openInputStream(playUri);
+                         OutputStream os = new FileOutputStream(tmpIn)) {
+                        if (is == null) throw new Exception("文件读不到（权限或已被删除）");
+                        byte[] buf = new byte[262144]; int n;
+                        while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
+                    }
+                    in = tmpIn;
+                }
+                android.media.MediaExtractor ex = new android.media.MediaExtractor();
+                try {
+                    ex.setDataSource(in.getAbsolutePath());
+                    for (int i = 0; i < ex.getTrackCount(); i++) {
+                        String m = ex.getTrackFormat(i)
+                            .getString(android.media.MediaFormat.KEY_MIME);
+                        if (m != null && m.startsWith("audio/")) { mime = m; break; }
+                    }
+                } catch (Exception ignored) {
+                } finally { ex.release(); }
+                if (mime == null)
+                    throw new Exception("文件里找不到音频轨道，可能已损坏或不是音频文件");
+                File wav = new File(getCacheDir(), "fb_" + System.nanoTime() + ".wav");
+                MainActivity.Transcoder.toWav(in, wav);
+                if (!wav.exists() || wav.length() < 1024)
+                    throw new Exception("解码没产出声音，文件可能已损坏");
+                syncHandler.post(() -> {
+                    if (gen != generation) { wav.delete(); return; }
+                    releasePlayer();
+                    startPlayer(t, Uri.fromFile(wav), gen, autoplay, seekMs);
+                });
+            } catch (Exception e) {
+                final String fmt = mime == null ? "" : "（音轨格式 " + mime + "）";
+                final String msg = e.getMessage() == null ? "解码失败" : e.getMessage();
+                syncHandler.post(() -> {
+                    if (gen != generation) return;
+                    loading = false;
+                    reportError(t, "这首播不了" + fmt + "：" + msg
+                        + "。可到转换页转成 MP3/M4A 再播");
+                });
+            } finally {
+                if (tmpIn != null) tmpIn.delete();
+            }
+        }).start();
     }
 
     void startPlayer(final Track t, Uri playUri, final int gen, final boolean autoplay, final int seekMs) {
@@ -745,6 +804,14 @@ public class PlaybackService extends Service {
                 loading = true; error = null; notifyChanged();
                 final int idx = index;
                 syncHandler.postDelayed(() -> { if (idx == index) playAt(idx, true, seekMs, true); }, 1200);
+                return true;
+            }
+            if (!t.isOnline() && !fallbackTried) {
+                // 本地文件 MediaPlayer 播不了（FLAC/m4a标签/采样率等兼容问题）：
+                // 先自家解码转 WAV 再播，救不回来才报具体原因
+                fallbackTried = true;
+                loading = true; error = null; notifyChanged();
+                tryFallbackDecode(t, playUri, gen, autoplay, seekMs, what, extra);
                 return true;
             }
             reportError(t, t.isOnline()
