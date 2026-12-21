@@ -143,6 +143,7 @@ public class MainActivity extends Activity {
         String msg = "等待转换";
         Uri outUri; String outName; File tmpResult; boolean saved; Button saveBtn;
         volatile boolean saving = false;
+        boolean isVideo = false; // 视频文件：转换=提取音频
         String badReason = null; // 入库检测出的损坏原因，非空=已损坏不可转换/播放
         String verifyNote = null; // 降级验证（头部解析）通过时的原因记录，显示在完成行
         long metaDurationMs = 0; // 元信息时长，转换后验证按 ±5 秒口径对比
@@ -336,6 +337,13 @@ public class MainActivity extends Activity {
         pickBtn = bigButton("＋  用系统文件管理器选择 NCM / 音频（可多选）", CARD2, INK);
         pickBtn.setOnClickListener(v -> pickFiles(false));
         pageConvert.addView(pickBtn, marginTop(8));
+
+        Button videoBtn = bigButton("🎬  上传视频提取音频（MP4/MOV/MKV/WEBM）", CARD2, AMBER);
+        videoBtn.setOnClickListener(v -> {
+            if (running) { toast("正在转换，稍等一下"); return; }
+            FilePicker.pickFiles(this, REQ_PICK, new String[]{"video/*"});
+        });
+        pageConvert.addView(videoBtn, marginTop(8));
 
         pageConvert.addView(sectionLabel("输出目录"), marginTop(16));
         outDirTv = tv("输出文件夹：" + outDirDisplay(), 13.5f, AMBER, false);
@@ -646,11 +654,19 @@ public class MainActivity extends Activity {
         j.name = queryName(uri);
         j.size = querySize(uri);
         j.title = stripExt(j.name);
+        j.isVideo = VideoAudio.isVideoName(j.name);
+        if (j.isVideo) j.msg = "等待提取音频";
         jobs.add(j);
         listBox.addView(buildRow(j), marginTop(jobs.size() > 1 ? 10 : 0));
         countTv.setText("共 " + jobs.size() + " 个");
         // 后台读 NCM 元信息显示封面歌名 + 入库前文件好坏检测（ioExec，不排转换/分轨的队）
         ioExec.execute(() -> {
+            if (j.isVideo) {
+                // 视频：封面取中间帧，不做音频坏文件检测（提取时再验音轨）
+                j.cover = VideoAudio.coverFrame(this, uri);
+                runOnUiThread(() -> refreshRow(j));
+                return;
+            }
             try {
                 if (j.name.toLowerCase(Locale.ROOT).endsWith(".ncm")) {
                     byte[] head = readAll(uri, 16 * 1024 * 1024);
@@ -875,12 +891,14 @@ public class MainActivity extends Activity {
                     boolean forceLocal = EncryptedAudio.isEncrypted(j.name)
                         || "av3a".equals(j.fmt);
                     try {
-                        if ((convertEnhance || mode >= 3) && !forceLocal) convertCloudOne(j, mode);
+                        if (j.isVideo) extractVideoOne(j);
+                        else if ((convertEnhance || mode >= 3) && !forceLocal) convertCloudOne(j, mode);
                         else convertOne(j, mode);
                     } catch (Exception first) {
                         if (j.badReason != null) throw first;
                         runOnUiThread(() -> { j.msg = "验证没通过，自动重试中"; refreshRow(j); });
-                        if ((convertEnhance || mode >= 3) && !forceLocal) convertCloudOne(j, mode);
+                        if (j.isVideo) extractVideoOne(j);
+                        else if ((convertEnhance || mode >= 3) && !forceLocal) convertCloudOne(j, mode);
                         else convertOne(j, mode);
                     }
                     j.state = 2; j.msg = "完成 · 已验证可播 · 待保存"
@@ -911,6 +929,33 @@ public class MainActivity extends Activity {
                 saveAllBtn.setVisibility(okF > 0 ? View.VISIBLE : View.GONE);
             });
         });
+    }
+
+    void extractVideoOne(Job j) throws Exception {
+        File resDir = new File(getCacheDir(), "results");
+        VideoAudio.Result r = VideoAudio.extract(this, j.uri, resDir,
+            (pct, msg) -> runOnUiThread(() -> { j.msg = msg; refreshRow(j); }));
+        if (r.cover != null && r.cover.length > 0) j.cover = r.cover;
+        if (r.durationMs > 0) j.metaDurationMs = r.durationMs;
+        String base = safeName(j.title != null && !j.title.isEmpty()
+            ? j.title : stripExt(j.name));
+        String outName0 = base + "." + r.ext;
+        File rf = new File(resDir, System.nanoTime() + "_" + outName0);
+        copyFile(r.file, rf);
+        r.file.delete();
+        // 歌名写视频名、封面用视频帧，统一嵌标签
+        AudioTags.embedInPlace(rf, r.ext, base, j.artist, j.album, j.cover);
+        AudioCheck.Result post = AudioCheck.checkFile(rf, false, j.metaDurationMs);
+        if (!post.ok) {
+            rf.delete();
+            throw new Exception("提取后验证没通过：" + post.reason);
+        }
+        j.verifyNote = (r.lossless ? "音轨无损直出" : "音轨转码提取")
+            + (post.note == null ? "" : " · " + post.note);
+        j.outName = outName0;
+        j.tmpResult = rf;
+        j.saved = false; j.outUri = null;
+        runOnUiThread(() -> refreshRow(j));
     }
 
     void convertOne(Job j, int mode) throws Exception {
