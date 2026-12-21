@@ -824,6 +824,32 @@ public class PlayerActivity extends Activity {
         finally { if (c != null) c.disconnect(); }
     }
 
+    /** MMR 读不到内嵌图时自写解析兜底（FLAC PICTURE / MP3 APIC / M4A covr / OGG）。 */
+    AudioTags.Meta readTagsFallback(android.net.Uri uri) {
+        try {
+            java.io.File f;
+            boolean tmp = false;
+            if ("file".equals(uri.getScheme())) {
+                f = new java.io.File(uri.getPath());
+            } else {
+                f = new java.io.File(getCacheDir(), "tagprobe_" + System.nanoTime());
+                tmp = true;
+                try (java.io.InputStream in = getContentResolver().openInputStream(uri);
+                     java.io.OutputStream out = new java.io.FileOutputStream(f)) {
+                    if (in == null) return null;
+                    byte[] buf = new byte[262144]; int n; long total = 0;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n); total += n;
+                        if (total > 32L * 1024 * 1024) break;
+                    }
+                }
+            }
+            AudioTags.Meta m = AudioTags.readMeta(f);
+            if (tmp) f.delete();
+            return m;
+        } catch (Exception e) { return null; }
+    }
+
     void ensureCover(PlaybackService.Track t) {
         if (t == null) {
             coverUri = null; metaArtist = null; coverGen++;
@@ -886,6 +912,13 @@ public class PlayerActivity extends Activity {
                     byte[] pic = mmr.getEmbeddedPicture();
                     if (pic != null && pic.length > 0) bmp = decodeCover(pic);
                     artist = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST);
+                    if (bmp == null || artist == null) {
+                        AudioTags.Meta am = readTagsFallback(uri);
+                        if (am != null) {
+                            if (bmp == null && am.cover != null) bmp = decodeCover(am.cover);
+                            if (artist == null) artist = am.artist;
+                        }
+                    }
                 } catch (Exception ignored) {
                 } finally {
                     try { mmr.release(); } catch (Exception ignored) {}
@@ -4020,6 +4053,11 @@ public class PlayerActivity extends Activity {
                                 byte[] pic = mmr.getEmbeddedPicture();
                                 if (pic != null)
                                     bmp = ImageCache.decodeDownsampled(pic, dp(96));
+                                if (bmp == null) {
+                                    AudioTags.Meta am = readTagsFallback(t.uri);
+                                    if (am != null && am.cover != null)
+                                        bmp = ImageCache.decodeDownsampled(am.cover, dp(96));
+                                }
                             } finally { try { mmr.release(); } catch (Exception ignored) {} }
                         }
                     } catch (Exception ignored) {}

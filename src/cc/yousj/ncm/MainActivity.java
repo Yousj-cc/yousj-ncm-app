@@ -129,6 +129,7 @@ public class MainActivity extends Activity {
 
     static class StemFile {
         String jobId, name, label; long size;
+        String title, artist, album; byte[] cover;
         Uri outUri; File tmp; boolean saved;
         volatile boolean busy = false; // 保存/下载播放进行中，防重复点
         Button saveBtn; TextView stateTv;
@@ -136,7 +137,7 @@ public class MainActivity extends Activity {
 
     static class Job {
         Uri uri; String name; long size;
-        String title, artist, album, fmt;
+        String title, artist, album, fmt, albumPic;
         byte[] cover;
         int state = 0; //0待处理 1处理中 2完成 3失败
         String msg = "等待转换";
@@ -652,11 +653,11 @@ public class MainActivity extends Activity {
         ioExec.execute(() -> {
             try {
                 if (j.name.toLowerCase(Locale.ROOT).endsWith(".ncm")) {
-                    byte[] head = readAll(uri, 4 * 1024 * 1024);
+                    byte[] head = readAll(uri, 16 * 1024 * 1024);
                     Ncm.Meta m = Ncm.parseMeta(head);
                     if (m != null) {
                         j.title = m.title != null ? m.title : j.title;
-                        j.artist = m.artist; j.album = m.album; j.fmt = m.format; j.cover = m.cover;
+                        j.artist = m.artist; j.album = m.album; j.fmt = m.format; j.cover = m.cover; j.albumPic = m.albumPic;
                         j.metaDurationMs = m.durationMs;
                     }
                 }
@@ -918,9 +919,13 @@ public class MainActivity extends Activity {
                 Ncm.Meta m = metaOut[0];
                 if (m != null) {
                     if (m.title != null) j.title = m.title;
-                    j.artist = m.artist; j.album = m.album; j.cover = m.cover;
+                    if (m.artist != null) j.artist = m.artist;
+                    if (m.album != null) j.album = m.album;
+                    if (m.cover != null) j.cover = m.cover;
+                    if (m.albumPic != null) j.albumPic = m.albumPic;
                     j.metaDurationMs = m.durationMs;
                 }
+                fillMetaFromAudio(j, tmpIn);
             } else {
                 byte[] head = readAll(j.uri, 1024 * 1024);
                 AudioCheck.Result pre = AudioCheck.checkHeader(head, j.size > 0 ? j.size : head.length, j.name);
@@ -945,6 +950,11 @@ public class MainActivity extends Activity {
                     } finally { wav.delete(); }
                 }
             }
+            if (j.cover == null || j.cover.length == 0) {
+                fillMetaFromAudio(j, tmpIn);
+                if ((j.cover == null || j.cover.length == 0) && j.albumPic != null)
+                    j.cover = downloadCover(j.albumPic);
+            }
             String base = safeName(j.title != null && !j.title.isEmpty() ? j.title : stripExt(j.name));
             if (j.artist != null && !j.artist.isEmpty() && !base.contains(j.artist)) base = safeName(j.artist + " - " + base);
             File resDir = new File(getCacheDir(), "results");
@@ -954,13 +964,7 @@ public class MainActivity extends Activity {
                 outExt = srcFmt == null || srcFmt.isEmpty() ? extOf(j.name) : srcFmt;
                 String outName0 = base + "." + outExt;
                 rf = new File(resDir, System.nanoTime() + "_" + outName0);
-                if ("mp3".equals(outExt) && tmpIn.length() <= 60L * 1024 * 1024) {
-                    byte[] audio = readFile(tmpIn);
-                    byte[] outBytes = Id3.embed(audio, j.title, j.artist, j.album, j.cover);
-                    try (FileOutputStream fos = new FileOutputStream(rf)) { fos.write(outBytes); }
-                } else {
-                    copyFile(tmpIn, rf);
-                }
+                copyFile(tmpIn, rf);
                 j.outName = outName0;
             } else {
                 outExt = mode == 1 ? "wav" : "m4a";
@@ -972,6 +976,9 @@ public class MainActivity extends Activity {
                 copyFile(tmpOut, rf);
                 j.outName = outName0;
             }
+            // 所有输出统一嵌歌名/歌手/专辑/封面（原格式直出也不例外，
+            // 以前只有 MP3 嵌、FLAC 直出封面全丢）
+            AudioTags.embedInPlace(rf, outExt, j.title, j.artist, j.album, j.cover);
             AudioCheck.Result post = AudioCheck.checkFile(rf, false, j.metaDurationMs);
             if (!post.ok) {
                 rf.delete();
@@ -1664,7 +1671,11 @@ public class MainActivity extends Activity {
                         Ncm.Meta meta = metaOut[0];
                         String title = meta != null && meta.title != null ? meta.title : stripExt(job.name);
                         String artist = meta != null ? meta.artist : job.artist;
-                        if (meta != null) { job.title = title; job.artist = artist; job.album = meta.album; job.cover = meta.cover; }
+                        if (meta != null) { job.title = title; job.artist = artist; job.album = meta.album;
+                            if (meta.cover != null) job.cover = meta.cover;
+                            if (meta.albumPic != null) job.albumPic = meta.albumPic; }
+                        if ((job.cover == null || job.cover.length == 0) && job.albumPic != null)
+                            job.cover = downloadCover(job.albumPic);
                         String base = safeName(artist != null && !artist.isEmpty() ? artist + " - " + title : title);
                         runOnUiThread(() -> {
                             stemsProgress.setProgress(10);
@@ -1697,6 +1708,8 @@ public class MainActivity extends Activity {
                         sf.name = f.optString("name");
                         sf.label = (qTotal > 1 ? "第" + qn + "首 " : "") + f.optString("label", sf.name);
                         sf.size = f.optLong("size");
+                        sf.title = stripExt(sf.name);
+                        sf.artist = job.artist; sf.album = job.album; sf.cover = job.cover;
                         list.add(sf);
                     }
                     okCount++;
@@ -1773,6 +1786,7 @@ public class MainActivity extends Activity {
         // 下载后验证，坏了自动重新下载一次
         for (int attempt = 0; attempt < 2; attempt++) {
             sf.tmp = downloadJobFile(sf.jobId, sf.name, cb);
+            AudioTags.embedInPlace(sf.tmp, extOf(sf.name), sf.title, sf.artist, sf.album, sf.cover);
             AudioCheck.Result post = AudioCheck.checkFile(sf.tmp);
             if (post.ok) return sf.tmp;
             sf.tmp.delete(); sf.tmp = null;
@@ -1947,6 +1961,57 @@ public class MainActivity extends Activity {
 
     // 云端转换：新格式(MP3/FLAC/MP4/OGG/OPUS/WEBM)或开增强时走后端
     // 结果原版+增强版全部下载，手动保存时一起存
+    /** 转换前补齐歌名/歌手/专辑/封面：NCM 元信息、源文件内嵌标签、albumPic 下载。 */
+    void ensureJobMeta(Job j) {
+        try {
+            if (j.name.toLowerCase(Locale.ROOT).endsWith(".ncm")
+                    && (j.cover == null || j.artist == null)) {
+                byte[] head = readAll(j.uri, 16 * 1024 * 1024);
+                Ncm.Meta m = Ncm.parseMeta(head);
+                if (m != null) {
+                    if (j.title == null || j.title.equals(stripExt(j.name))) j.title = m.title;
+                    if (j.artist == null) j.artist = m.artist;
+                    if (j.album == null) j.album = m.album;
+                    if (j.cover == null) j.cover = m.cover;
+                    if (j.albumPic == null) j.albumPic = m.albumPic;
+                    if (j.fmt == null) j.fmt = m.format;
+                }
+            }
+        } catch (Exception ignored) {}
+        if ((j.cover == null || j.cover.length == 0) && j.albumPic != null)
+            j.cover = downloadCover(j.albumPic);
+    }
+    void fillMetaFromAudio(Job j, File audio) {
+        try {
+            AudioTags.Meta am = AudioTags.readMeta(audio);
+            if ((j.title == null || j.title.isEmpty()) && am.title != null) j.title = am.title;
+            if ((j.artist == null || j.artist.isEmpty()) && am.artist != null) j.artist = am.artist;
+            if ((j.album == null || j.album.isEmpty()) && am.album != null) j.album = am.album;
+            if ((j.cover == null || j.cover.length == 0) && am.cover != null) j.cover = am.cover;
+        } catch (Exception ignored) {}
+    }
+    byte[] downloadCover(String url) {
+        if (url == null || url.isEmpty()) return null;
+        java.net.HttpURLConnection c = null;
+        try {
+            c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            c.setConnectTimeout(10000); c.setReadTimeout(20000);
+            c.setRequestProperty("User-Agent", AppVersion.userAgent(this));
+            if (c.getResponseCode() != 200) return null;
+            try (InputStream in = c.getInputStream()) {
+                ByteArrayOutputStream o = new ByteArrayOutputStream();
+                byte[] buf = new byte[65536]; int n;
+                while ((n = in.read(buf)) > 0) {
+                    o.write(buf, 0, n);
+                    if (o.size() > 16 * 1024 * 1024) return null;
+                }
+                byte[] b = o.toByteArray();
+                return b.length > 0 ? b : null;
+            }
+        } catch (Exception e) { return null; }
+        finally { if (c != null) c.disconnect(); }
+    }
+
     void convertCloudOne(Job j, int mode) throws Exception {
         String fmt;
         if (mode == 1) fmt = "wav";
@@ -1964,6 +2029,7 @@ public class MainActivity extends Activity {
             throw new Exception(AudioCheck.isAv3aMsg(pre.reason)
                 ? pre.reason : "这个文件已损坏：" + pre.reason);
         }
+        ensureJobMeta(j);
         Map<String, String> fields = new LinkedHashMap<>();
         fields.put("format", fmt);
         fields.put("enhance", convertEnhance ? "1" : "0");
@@ -1982,6 +2048,9 @@ public class MainActivity extends Activity {
                 j.msg = progressText("下载结果中", got, total);
                 j.stateTv.setText(j.msg); j.stateTv.setTextColor(AMBER);
             }));
+            // 云端成品同样统一嵌标签封面（服务器产出不保证带）
+            AudioTags.embedInPlace(tmp, extOf(n),
+                stripExt(n), j.artist, j.album, j.cover);
             // 云端成品下载后逐个验证，坏的删掉报错（上层自动重试一次）
             AudioCheck.Result post = AudioCheck.checkFile(tmp, false, j.metaDurationMs);
             if (!post.ok) {

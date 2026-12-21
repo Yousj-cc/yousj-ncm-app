@@ -360,6 +360,11 @@ public class PlaybackService extends Service {
                     r.setDataSource(this, t.uri);
                     byte[] pic = r.getEmbeddedPicture();
                     if (pic != null) bmp = BitmapFactory.decodeByteArray(pic, 0, pic.length);
+                    if (bmp == null && "file".equals(t.uri.getScheme())) {
+                        AudioTags.Meta am = AudioTags.readMeta(new java.io.File(t.uri.getPath()));
+                        if (am.cover != null)
+                            bmp = BitmapFactory.decodeByteArray(am.cover, 0, am.cover.length);
+                    }
                 } catch (Exception ignored) {
                 } finally { try { r.release(); } catch (Exception ignored) {} }
             }
