@@ -681,6 +681,11 @@ public class MainActivity extends Activity {
             // 坏文件入库就标出来，不要混进正常列表点开才报错
             try {
                 AudioCheck.Result chk = AudioCheck.checkUri(this, uri, j.name);
+                if (chk.ok && "av3a".equals(chk.format)) {
+                    // 自动识别三维声：标出来，转换强制走本地解码（不走云端）
+                    j.fmt = "av3a";
+                    j.msg = "三维声 · 已自动识别，转换时本地解码";
+                }
                 if (!chk.ok) {
                     j.badReason = chk.reason;
                     j.state = 3;
@@ -960,7 +965,18 @@ public class MainActivity extends Activity {
 
     void convertOne(Job j, int mode) throws Exception {
         // 全流式：超清母带几百 MB 也不整文件进内存（旧版 readAll+validate整拷贝+decrypt整拷贝爆内存闪退）
-        boolean isNcm = j.name.toLowerCase(Locale.ROOT).endsWith(".ncm");
+        boolean isNcm = j.name.toLowerCase(Locale.ROOT).endsWith(".ncm")
+            || "av3a".equals(j.fmt) && EncryptedAudio.isEncrypted(j.name);
+        // 扩展名被改/没扩展名的 NCM 与裸三维声：按文件头自动识别
+        if (!isNcm && !EncryptedAudio.isEncrypted(j.name)) {
+            try {
+                byte[] h = readAll(j.uri, 1024 * 1024);
+                if (h.length >= 8 && h[0] == 'C' && h[1] == 'T' && h[2] == 'E'
+                        && h[3] == 'N' && h[4] == 'F' && h[5] == 'D'
+                        && h[6] == 'A' && h[7] == 'M') isNcm = true;
+                else if (AudioCheck.isAv3a(h)) j.fmt = "av3a";
+            } catch (Exception ignored) {}
+        }
         File tmpIn = new File(getCacheDir(), "in_" + System.nanoTime() + ".bin");
         File tmpOut = null;
         String srcFmt;

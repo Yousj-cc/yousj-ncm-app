@@ -49,6 +49,7 @@ public class PlaybackService extends Service {
         public String playError = null; // 这首最近一次播不了的原因，行上标出来，播成功清掉
         public boolean invalid = false; // 文件被删/权限没了，行上标记不崩溃
         public String badReason = null; // 列表扫描检测出的损坏原因，非空=已损坏
+        public boolean isAv3a = false; // 自动识别出的三维声 av3a：本地解码播，列表标徽章
         public Track(Uri u, String t) { uri = u; title = t; }
         public Track(Uri u, String t, String a) { uri = u; title = t; artist = a; }
         public boolean isOnline() { return videoId != null && !videoId.isEmpty(); }
@@ -156,6 +157,7 @@ public class PlaybackService extends Service {
                 if (t.album != null) o.put("album", t.album);
                 if (t.sourceVideoId != null) o.put("sourceVideoId", t.sourceVideoId);
                 if (t.badReason != null) o.put("badReason", t.badReason);
+                if (t.isAv3a) o.put("isAv3a", true);
                 arr.put(o);
             }
             int pos = prepared ? getPosition() : savedPosition;
@@ -189,6 +191,7 @@ public class PlaybackService extends Service {
                     tr.album = o.optString("album", null);
                     tr.sourceVideoId = o.optString("sourceVideoId", null);
                     tr.badReason = o.optString("badReason", null);
+                    tr.isAv3a = o.optBoolean("isAv3a", false);
                     String vid = o.optString("videoId", "");
                     if (!vid.isEmpty()) {
                         tr.videoId = vid;
@@ -227,6 +230,13 @@ public class PlaybackService extends Service {
                     continue; // 在线曲没有本地文件可验
                 }
                 AudioCheck.Result chk = AudioCheck.checkUri(this, t.uri, t.title);
+                // 自动识别三维声：标徽章，清掉旧版误报的损坏/找不到轨道
+                if (chk.ok && "av3a".equals(chk.format)) {
+                    if (!t.isAv3a) { t.isAv3a = true; changed = true; }
+                    if (t.badReason != null) { t.badReason = null; changed = true; }
+                    if (t.playError != null) { t.playError = null; changed = true; }
+                    continue;
+                }
                 boolean missing = !chk.ok && chk.reason != null
                     && (chk.reason.contains("文件没了") || chk.reason.contains("打不开"));
                 boolean newInvalid = missing;
@@ -510,6 +520,31 @@ public class PlaybackService extends Service {
         } finally { in.close(); }
     }
 
+    // 本地文件播放前自动识别：探文件头，三维声 av3a（裸 .m4a/.mp4 容器，
+    // 扩展名看不出来）/ NCM 内芯一律走本地解码，不先让 MediaPlayer 撞
+    // 「找不到音频轨道」；普通音频探完直接播。用户不用手动选、不用先转。
+    void probeLocalAsync(final Track t, final int gen, final boolean autoplay, final int seekMs) {
+        new Thread(() -> {
+            boolean av3a = false, ncm = false;
+            try {
+                byte[] head = readHead(t.uri, 1024 * 1024);
+                av3a = AudioCheck.isAv3a(head);
+                ncm = head.length >= 8 && head[0] == 'C' && head[1] == 'T'
+                    && head[2] == 'E' && head[3] == 'N' && head[4] == 'F'
+                    && head[5] == 'D' && head[6] == 'A' && head[7] == 'M';
+            } catch (Exception ignored) {}
+            final boolean fAv3a = av3a, fNcm = ncm;
+            syncHandler.post(() -> {
+                if (gen != generation) return;
+                if (fAv3a) { t.isAv3a = true; t.badReason = null; t.playError = null; }
+                if (fAv3a || fNcm) {
+                    armLoadTimeout(t);
+                    resolveNcmAsync(t, gen, autoplay, seekMs);
+                } else startPlayer(t, t.uri, gen, autoplay, seekMs);
+            });
+        }).start();
+    }
+
     // NCM 直接播放：本地解密到缓存后播，不改原文件；歌名/歌手/封面读 NCM 元信息
     void resolveNcmAsync(final Track t, final int gen, final boolean autoplay, final int seekMs) {
         new Thread(() -> {
@@ -573,7 +608,10 @@ public class PlaybackService extends Service {
                 syncHandler.post(() -> {
                     if (gen != generation) return;
                     prepared = false;
-                    reportError(t, t.badReason != null && AudioCheck.isAv3aMsg(t.badReason)
+                    String em = e.getMessage();
+                    reportError(t, t.isAv3a
+                        ? "三维声本地解码失败" + (em == null ? "" : "：" + em) + "，点这首可重试"
+                        : t.badReason != null && AudioCheck.isAv3aMsg(t.badReason)
                         ? t.badReason
                         : "这首解密/播放失败，文件可能没了或已损坏，点这首可重试");
                     t.invalid = true;
@@ -614,7 +652,7 @@ public class PlaybackService extends Service {
         syncHandler.removeCallbacks(loadTimeout);
         // 在线 90 秒；本地加密解密/三维声解码整首约 1 分钟，给 240 秒；普通本地 20 秒
         long ms = t != null && t.isOnline() ? 90000
-            : t != null && (t.isNcm() || t.isEncrypted()) ? 240000 : 20000;
+            : t != null && (t.isNcm() || t.isEncrypted() || t.isAv3a) ? 240000 : 20000;
         syncHandler.postDelayed(loadTimeout, ms);
     }
     void disarmLoadTimeout() { syncHandler.removeCallbacks(loadTimeout); }
@@ -645,6 +683,7 @@ public class PlaybackService extends Service {
         Track t = playlist.get(i);
         t.playError = null;
         // 已检测出损坏：点击瞬间明确报已损坏，不进 MediaPlayer 撞 -38
+        if (t.isAv3a) { t.badReason = null; t.playError = null; }
         if (t.badReason != null && !t.isOnline()) {
             loading = false;
             reportError(t, "已损坏：" + t.badReason + "，点这行可删除/重新获取");
@@ -667,10 +706,10 @@ public class PlaybackService extends Service {
         if (t.isOnline()) {
             // 流地址现拼，不用存下来的任何直链
             startPlayer(t, Uri.parse(t.streamUrl(onlineRetry)), gen, autoplay, seekMs);
-        } else if (t.isNcm() || t.isEncrypted()) {
+        } else if (t.isNcm() || t.isEncrypted() || t.isAv3a) {
             resolveNcmAsync(t, gen, autoplay, seekMs);
         } else {
-            startPlayer(t, t.uri, gen, autoplay, seekMs);
+            probeLocalAsync(t, gen, autoplay, seekMs);
         }
     }
 
@@ -695,6 +734,27 @@ public class PlaybackService extends Service {
                         while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
                     }
                     in = tmpIn;
+                }
+                // 兜底也自动识别三维声：av3a 系统解码器不认是正常的，
+                // 直接本地 Rust 解码成 WAV 再播，不报损坏
+                byte[] fbHead = new byte[1024 * 1024];
+                int fbN = 0;
+                try (InputStream his = new FileInputStream(in)) {
+                    int n;
+                    while (fbN < fbHead.length && (n = his.read(fbHead, fbN, fbHead.length - fbN)) > 0) fbN += n;
+                }
+                if (AudioCheck.isAv3a(java.util.Arrays.copyOf(fbHead, fbN))) {
+                    t.isAv3a = true;
+                    File avWav = new File(getCacheDir(), "av3a_fb_" + System.nanoTime() + ".wav");
+                    Av3aDecoder.decode(this, in, avWav, null);
+                    if (!avWav.exists() || avWav.length() < 1024)
+                        throw new Exception("三维声解码没产出声音");
+                    syncHandler.post(() -> {
+                        if (gen != generation) { avWav.delete(); return; }
+                        releasePlayer();
+                        startPlayer(t, Uri.fromFile(avWav), gen, autoplay, seekMs);
+                    });
+                    return;
                 }
                 android.media.MediaExtractor ex = new android.media.MediaExtractor();
                 try {

@@ -2288,6 +2288,7 @@ public class PlayerActivity extends Activity {
             else if (tr.isOnline()) subArtist = "在线"
                 + (subArtist != null ? " · " + subArtist : "")
                 + (tr.album != null && !tr.album.isEmpty() ? " · " + tr.album : "");
+            else if (tr.isAv3a) subArtist = "三维声" + (subArtist != null ? " · " + subArtist : "");
             else if (tr.isNcm()) subArtist = "NCM" + (subArtist != null ? " · " + subArtist : "");
             if (subArtist != null) {
                 boolean isErr = tr.invalid || tr.playError != null || tr.badReason != null;
@@ -4273,7 +4274,7 @@ public class PlayerActivity extends Activity {
             texts.addView(oneLine(tr.isOnline() ? tr.title
                 : (parts[0].isEmpty() ? tr.title : parts[0]),
                 15, cur ? AMBER : INK, cur));
-            String sub = (tr.isOnline() ? "在线 · " : tr.isNcm() ? "NCM · " : "")
+            String sub = (tr.isOnline() ? "在线 · " : tr.isAv3a ? "三维声 · " : tr.isNcm() ? "NCM · " : "")
                 + (tr.artist != null && !tr.artist.isEmpty() ? tr.artist
                     : parts[1] != null ? parts[1] : "");
             boolean showErr = tr.playError != null && !(cur && svc.playing);
