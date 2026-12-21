@@ -45,6 +45,7 @@ public class PlaybackService extends Service {
         // 真正的流地址每次播放时按 videoId 现拼，不存可能过期的直链
         public String videoId; public String coverUrl; public String album;
         public String sourceVideoId; // 在线歌保存到本地后的来源 videoId（本身是本地文件，不走在线流）
+        public boolean extractedFromVideo = false; // 视频提取的音频（缓存文件，可保存到本地）
         public String playError = null; // 这首最近一次播不了的原因，行上标出来，播成功清掉
         public boolean invalid = false; // 文件被删/权限没了，行上标记不崩溃
         public String badReason = null; // 列表扫描检测出的损坏原因，非空=已损坏
