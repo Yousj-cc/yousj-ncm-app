@@ -124,6 +124,7 @@ public class MainActivity extends Activity {
     int stemsQuality = 0; //0 standard 1 max
     boolean stemsEnhance = true;
     volatile boolean stemsRunning = false;
+    volatile Job convertCurrent = null, stemsCurrent = null; // 当前真正在跑的那首，状态显示/取消以此为准
     final List<StemFile> stemFiles = new ArrayList<>();
     static final String API_BASE = "https://yousj.cc/tools/audio/api";
 
@@ -143,6 +144,7 @@ public class MainActivity extends Activity {
         String msg = "等待转换";
         Uri outUri; String outName; File tmpResult; boolean saved; Button saveBtn;
         volatile boolean saving = false;
+        volatile boolean cancelled = false; // 点✕取消移除后置位，后台线程看到就丢弃结果不再复活
         boolean isVideo = false; // 视频文件：转换=提取音频
         String badReason = null; // 入库检测出的损坏原因，非空=已损坏不可转换/播放
         String verifyNote = null; // 降级验证（头部解析）通过时的原因记录，显示在完成行
@@ -713,17 +715,37 @@ public class MainActivity extends Activity {
         return true;
     }
 
+    // 状态一致性：没有转换在跑却还标着「处理中」(state=1) 是残留误报，
+    // 当场复位。旧版分轨页队列为空、没点开始分轨，点✕却提示正在处理，
+    // 就是转换批量把扫描到的歌逐首标 state=1、分轨页又不显示这个状态，
+    // 加上 removeJob 见 state=1 就拦死不让移除。
+    void normalizeStaleStates() {
+        if (running) return;
+        for (Job j : jobs) if (j.state == 1 && j != convertCurrent) {
+            j.state = 0; j.msg = "等待转换";
+            if (j.row != null) refreshRow(j);
+        }
+    }
+
     void removeJob(Job j) {
-        if (j.state == 1 || j.saving) { toast("这首正在处理，处理完再移除"); return; }
-        if (stemsRunning && stemsQueue.contains(j)) { toast("这首正在分轨队列里，分轨完再移除"); return; }
+        normalizeStaleStates();
+        boolean wasProcessing = j.state == 1 || j.saving
+            || (stemsRunning && (j == stemsCurrent || stemsQueue.contains(j)));
+        // 正在处理也能取消移除：置 cancelled，后台转换/分轨/保存看到就
+        // 丢弃这首的结果，不再把已移除的歌复活回列表
+        j.cancelled = true;
         jobs.remove(j);
         stemsQueue.remove(j);
         if (j.row != null && listBox != null) listBox.removeView(j.row);
-        if (j.tmpResult != null) j.tmpResult.delete();
-        for (File f : j.resultFiles) f.delete();
+        if (!wasProcessing) {
+            if (j.tmpResult != null) j.tmpResult.delete();
+            for (File f : j.resultFiles) f.delete();
+        }
         countTv.setText("共 " + jobs.size() + " 个");
         refreshStemsSongList(); refreshPlayerList(); refreshStemsSelText();
-        toast("已移除「" + j.name + "」，不会转换/分轨");
+        toast(wasProcessing
+            ? "已取消并移除「" + j.name + "」，不会继续转换/分轨"
+            : "已移除「" + j.name + "」，不会转换/分轨");
     }
 
     View buildRow(Job j) {
@@ -910,6 +932,8 @@ public class MainActivity extends Activity {
         exec.execute(() -> {
             int done = 0, ok = 0;
             for (Job j : todo) {
+                if (j.cancelled) continue; // 已点✕取消移除，绝不自动转
+                convertCurrent = j;
                 j.state = 1; j.msg = "转换中";
                 runOnUiThread(() -> refreshRow(j));
                 try {
@@ -932,26 +956,40 @@ public class MainActivity extends Activity {
                         else if (useServerConvert(j, mode)) convertCloudOne(j, mode);
                         else convertOne(j, mode);
                     }
-                    j.state = 2; j.msg = "完成 · 已验证可播 · 待保存"
-                        + (j.verifyNote == null ? "" : "（" + j.verifyNote + "）"); ok++;
+                    if (j.cancelled) { // 转换中被取消移除：丢弃结果不复活
+                        if (j.tmpResult != null) j.tmpResult.delete();
+                        for (File f : j.resultFiles) f.delete();
+                        j.state = 0;
+                    } else {
+                        j.state = 2; j.msg = "完成 · 已验证可播 · 待保存"
+                            + (j.verifyNote == null ? "" : "（" + j.verifyNote + "）"); ok++;
+                    }
                 } catch (OutOfMemoryError e) {
                     System.gc();
+                    if (j.cancelled) { j.state = 0; }
+                    else {
                     j.state = 3;
                     j.msg = "失败：文件太大内存不足，已跳过这首（其它首继续）";
                     runOnUiThread(() -> toast(j.name + " 太大内存不足，已跳过"));
+                    }
                 } catch (Exception e) {
+                    if (j.cancelled) { j.state = 0; }
+                    else {
                     j.state = 3;
                     final String em = e.getMessage();
                     j.msg = "失败：" + (em == null ? "转换失败" : em);
                     runOnUiThread(() -> toast(j.name + " 转换失败，原因看这一行"));
+                    }
                 }
+                if (convertCurrent == j) convertCurrent = null;
                 done++;
                 final int d = done;
                 runOnUiThread(() -> { refreshRow(j); progress.setProgress(d); });
             }
             final int okF = ok, total = todo.size();
             runOnUiThread(() -> {
-                running = false;
+                running = false; convertCurrent = null;
+                normalizeStaleStates(); refreshStemsSongList();
                 pickBtn.setEnabled(true); startBtn.setEnabled(true);
                 startBtn.setText("开始转换（输出 " + CONVERT_FMTS[formatMode] + "）");
                 progress.setVisibility(View.GONE);
@@ -1587,7 +1625,8 @@ public class MainActivity extends Activity {
     void refreshStemsSelText() {
         if (stemsSelTv == null) return;
         if (stemsQueue.isEmpty()) {
-            stemsSelTv.setText("还没选歌，点上面多选加入队列，或手动选文件（可多选）");
+            stemsSelTv.setText("还没选歌，点上面多选加入队列，或手动选文件（可多选）"
+                + (running ? "。另有转换在跑，歌行标「转换中」的那是转换、不是分轨，点✕可取消" : ""));
         } else {
             StringBuilder sb = new StringBuilder("分轨队列 " + stemsQueue.size() + " 首：");
             for (int i = 0; i < stemsQueue.size(); i++) {
@@ -1603,6 +1642,7 @@ public class MainActivity extends Activity {
 
     void refreshStemsSongList() {
         if (stemsSongBox == null) return;
+        normalizeStaleStates();
         stemsSongBox.removeAllViews();
         if (jobs.isEmpty()) {
             TextView e = tv("还没有歌。先扫描网易云目录，或手动多选。", 13, MUTED, false);
@@ -1622,11 +1662,16 @@ public class MainActivity extends Activity {
             texts.setOrientation(LinearLayout.VERTICAL);
             TextView t = tv(j.title != null ? j.title : j.name, 14, INK, sel);
             t.setMaxLines(1); t.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            TextView sub2 = tv(j.name + (j.size > 0 ? " · " + humanSize(j.size) : ""), 12, MUTED, false);
+            String stateNote = j == stemsCurrent && stemsRunning ? " · 分轨中，点✕可取消"
+                : j.state == 1 ? " · 转换中（不是分轨），点✕可取消"
+                : j.saving ? " · 保存中，点✕可取消" : "";
+            TextView sub2 = tv(j.name + (j.size > 0 ? " · " + humanSize(j.size) : "") + stateNote,
+                12, stateNote.isEmpty() ? MUTED : AMBER, false);
             sub2.setMaxLines(1); sub2.setEllipsize(android.text.TextUtils.TruncateAt.END);
             texts.addView(t); texts.addView(sub2);
             row.addView(texts, new LinearLayout.LayoutParams(0, -2, 1f));
-            TextView mark = tv(sel ? "队列第" + (qi + 1) + "首" : "点选加入", 12.5f, sel ? AMBER : MUTED, sel);
+            TextView mark = tv(j == stemsCurrent && stemsRunning ? "分轨中"
+                : sel ? "队列第" + (qi + 1) + "首" : "点选加入", 12.5f, sel ? AMBER : MUTED, sel);
             row.addView(mark);
             Button rm = new Button(this);
             rm.setText("✕"); rm.setTextSize(14); rm.setAllCaps(false);
@@ -1696,12 +1741,15 @@ public class MainActivity extends Activity {
     }
 
     void toggleStems(Job j) {
-        if (stemsRunning) { toast("正在分轨，队列不能改"); return; }
+        if (stemsRunning && j == stemsCurrent) { toast("这首正在分轨，点✕可取消移除"); return; }
+        if (stemsRunning && !stemsQueue.contains(j)) { toast("正在分轨，先等这批分完再加歌"); return; }
         if (j.badReason != null) { showBadDialog(j, "不能分轨，建议删除后重新下载"); return; }
         if (stemsQueue.contains(j)) stemsQueue.remove(j); else stemsQueue.add(j);
         refreshStemsSelText(); refreshStemsSongList();
     }
     void selectForStems(Job j) {
+        // 只加入队列、绝不自动开始分轨；开始只能点「开始 AI 分轨」
+        if (stemsRunning) { toast("正在分轨，先等这批分完再加歌"); showPage(1); return; }
         if (!stemsQueue.contains(j)) stemsQueue.add(j);
         refreshStemsSelText();
         showPage(1);
@@ -1784,6 +1832,8 @@ public class MainActivity extends Activity {
             StringBuilder failNote = new StringBuilder();
             for (int qi = 0; qi < queue.size(); qi++) {
                 Job job = queue.get(qi);
+                if (job.cancelled) continue; // 已取消移除，绝不自动分轨
+                stemsCurrent = job;
                 final int qn = qi + 1, qTotal = queue.size();
                 final String songName = job.title != null ? job.title : job.name;
                 File decryptedTmp = null;
@@ -1826,6 +1876,7 @@ public class MainActivity extends Activity {
                     }
                     runOnUiThread(this::startStemsTicker);
                     JSONObject done = pollJobJson(jid, j -> {
+                        if (job.cancelled) throw new RuntimeException("已取消");
                         stemsLastJob = j; stemsJobFetchedAtMs = System.currentTimeMillis();
                         runOnUiThread(() -> {
                             int pct = j.optInt("progress");
@@ -1858,17 +1909,20 @@ public class MainActivity extends Activity {
                     });
                 } catch (OutOfMemoryError e) {
                     System.gc();
-                    failNote.append("「").append(songName).append("」内存不足；");
+                    if (!job.cancelled) failNote.append("「").append(songName).append("」内存不足；");
                 } catch (Exception e) {
-                    String em = e.getMessage();
-                    failNote.append("「").append(songName).append("」")
-                        .append(em == null ? "网络或服务器问题" : em).append("；");
+                    if (!job.cancelled) {
+                        String em = e.getMessage();
+                        failNote.append("「").append(songName).append("」")
+                            .append(em == null ? "网络或服务器问题" : em).append("；");
+                    }
                 } finally {
+                    if (stemsCurrent == job) stemsCurrent = null;
                     if (decryptedTmp != null) decryptedTmp.delete();
                 }
             }
             final int okF = okCount;
-            stemsRunning = false;
+            stemsRunning = false; stemsCurrent = null;
             runOnUiThread(() -> {
                 stemsStartBtn.setEnabled(true);
                 stemsStartBtn.setText("开始 AI 分轨（队列逐首）");
@@ -1878,6 +1932,7 @@ public class MainActivity extends Activity {
                 if (skipF > 0) msg += "跳过 " + skipF + " 首（已损坏或超 80MB）。";
                 if (failNote.length() > 0) msg += "失败：" + failNote;
                 stemsStatusTv.setText(msg);
+                refreshStemsSongList(); refreshStemsSelText();
                 toast("分轨完成 " + okF + "/" + queue.size() + " 首");
             });
         });
