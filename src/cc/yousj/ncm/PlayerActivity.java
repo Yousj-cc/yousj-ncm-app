@@ -170,7 +170,7 @@ public class PlayerActivity extends Activity {
         boolean isModel() { return "model".equals(id); }
     }
     static final LyricSource[] LYRIC_SOURCES = {
-        new LyricSource("cloud-ytmusic", "YT Music歌词"),
+        new LyricSource("cloud-ytmusic", "YT Music"),
         new LyricSource("cloud-lrclib", "LRCLIB"),
         new LyricSource("cloud-netease", "网易云"),
         new LyricSource("model", "模型识别"),
@@ -436,7 +436,9 @@ public class PlayerActivity extends Activity {
         obLp3.leftMargin = dp(6);
         offsetRow.addView(zeroBtn, obLp3);
         offsetTv = tv("", 12, AMBER, false);
-        LinearLayout.LayoutParams otLp = new LinearLayout.LayoutParams(-2, -2);
+        offsetTv.setSingleLine(true); offsetTv.setMaxLines(1);
+        offsetTv.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams otLp = new LinearLayout.LayoutParams(0, -2, 1f);
         otLp.leftMargin = dp(8);
         offsetRow.addView(offsetTv, otLp);
         root.addView(offsetRow, mt(8));
@@ -460,6 +462,8 @@ public class PlayerActivity extends Activity {
         ctLp.leftMargin = dp(8);
         copyRow.addView(copyTsBtn, ctLp);
         TextView copyHint = tv("点句跳转 · 长按选段", 11.5f, MUTED, false);
+        copyHint.setSingleLine(true); copyHint.setMaxLines(1);
+        copyHint.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams chLp = new LinearLayout.LayoutParams(0, -2, 1f);
         chLp.leftMargin = dp(10);
         copyRow.addView(copyHint, chLp);
@@ -607,6 +611,8 @@ public class PlayerActivity extends Activity {
         Button b = new Button(this);
         b.setText(s); b.setTextSize(13); b.setTextColor(color);
         b.setTypeface(Typeface.DEFAULT_BOLD); b.setAllCaps(false);
+        b.setSingleLine(true); b.setMaxLines(1);
+        b.setEllipsize(TextUtils.TruncateAt.END);
         b.setMinWidth(0); b.setMinimumWidth(0);
         b.setMinHeight(0); b.setMinimumHeight(0);
         b.setPadding(dp(16), 0, dp(16), 0);
@@ -618,6 +624,8 @@ public class PlayerActivity extends Activity {
     Button segBtn(String s) {
         Button b = new Button(this);
         b.setText(s); b.setTextSize(14); b.setAllCaps(false);
+        b.setSingleLine(true); b.setMaxLines(1);
+        b.setEllipsize(TextUtils.TruncateAt.END);
         b.setMinWidth(0); b.setMinimumWidth(0);
         b.setMinHeight(0); b.setMinimumHeight(0);
         b.setPadding(0, 0, 0, 0);
@@ -1178,12 +1186,10 @@ public class PlayerActivity extends Activity {
         return null;
     }
 
-    // 来源是否适用于本首：YT Music 歌词仅在线歌（有 videoId），本地歌跳过此源
+    // 来源是否适用于本首：YT Music 歌词在线歌按 videoId 直查，
+    // 本地/转换文件按歌名+歌手搜 YT Music 匹配（服务端 /song-lyrics?q=）
     boolean sourceApplicable(LyricSource src, PlaybackService.Track t) {
-        if ("cloud-ytmusic".equals(src.id))
-            return t != null && t.isOnline()
-                && t.videoId != null && !t.videoId.isEmpty();
-        return true;
+        return t != null;
     }
 
     // 页签可见性：模型恒显示（可主动识别）；云端源查到/有缓存才显示，不显示空页签；
@@ -1421,11 +1427,15 @@ public class PlayerActivity extends Activity {
                               String song, String artist, int durSec) {
         if (song.isEmpty() && !"cloud-ytmusic".equals(sourceId)) return null;
         if ("cloud-ytmusic".equals(sourceId)) {
-            // 后端契约：GET /ytmusic/song-lyrics?videoId= → {ok, source, lrc}
+            // 后端契约：在线歌 /ytmusic/song-lyrics?videoId=，
+            // 本地歌 ?q=歌名 歌手（服务端搜 YT Music 匹配）→ {ok, source, lrc}
             try {
+                String qs = t.isOnline() && t.videoId != null && !t.videoId.isEmpty()
+                    ? "videoId=" + URLEncoder.encode(t.videoId, "UTF-8")
+                    : "q=" + URLEncoder.encode(
+                        (song + " " + (artist == null ? "" : artist)).trim(), "UTF-8");
                 String body = httpGet(MainActivity.API_BASE
-                    + "/ytmusic/song-lyrics?videoId="
-                    + URLEncoder.encode(t.videoId, "UTF-8"));
+                    + "/ytmusic/song-lyrics?" + qs);
                 if (body == null) return null;
                 JSONObject o = new JSONObject(body);
                 String lrc = o.optString("lrc", "");
@@ -3577,6 +3587,25 @@ public class PlayerActivity extends Activity {
             String rootId = android.provider.DocumentsContract.getTreeDocumentId(tree);
             Uri rootDoc = android.provider.DocumentsContract
                 .buildDocumentUriUsingTree(tree, rootId);
+            // 重复保存同名覆盖：先删同名旧文件，防生成「歌名 (1)」副本
+            try {
+                Uri children = android.provider.DocumentsContract
+                    .buildChildDocumentsUriUsingTree(tree, rootId);
+                try (android.database.Cursor c = getContentResolver().query(children,
+                        new String[]{android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                            android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME},
+                        null, null, null)) {
+                    if (c != null) while (c.moveToNext()) {
+                        if (fileName.equals(c.getString(1))) {
+                            Uri old = android.provider.DocumentsContract
+                                .buildDocumentUriUsingTree(tree, c.getString(0));
+                            try { android.provider.DocumentsContract
+                                .deleteDocument(getContentResolver(), old); }
+                            catch (Exception ignored) {}
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
             Uri created = android.provider.DocumentsContract.createDocument(
                 getContentResolver(), rootDoc, MainActivity.mimeOf(fileName), fileName);
             if (created == null) throw new Exception("在输出文件夹建不了文件");
@@ -3589,6 +3618,14 @@ public class PlayerActivity extends Activity {
             return created;
         }
         if (Build.VERSION.SDK_INT >= 29) {
+            // 重复保存同名覆盖：先删同名旧文件，防「歌名 (1)」副本
+            try {
+                getContentResolver().delete(MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    MediaStore.Downloads.DISPLAY_NAME + "=? AND "
+                        + MediaStore.Downloads.RELATIVE_PATH + " LIKE ?",
+                    new String[]{fileName,
+                        Environment.DIRECTORY_DOWNLOADS + "/Yousj音乐转换器%"});
+            } catch (Exception ignored) {}
             ContentValues cv = new ContentValues();
             cv.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
             cv.put(MediaStore.Downloads.MIME_TYPE, MainActivity.mimeOf(fileName));
