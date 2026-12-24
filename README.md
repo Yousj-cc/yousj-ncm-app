@@ -31,3 +31,7 @@ apksigner sign --ks <your-keystore> --out YousjNCM.apk aligned.apk
 ## 许可
 
 MIT。闽ICP备2024081644号-2 · yousj@yousj.cc
+
+## License
+
+MIT + NO CLAUDE License (MITNC-1.0) — see [LICENSE](LICENSE). No Claude / Anthropic use permitted.
