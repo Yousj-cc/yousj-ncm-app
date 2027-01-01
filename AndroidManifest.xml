@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="cc.yousj.ncmconverter"
-    android:versionCode="34" android:versionName="1.6.9">
+    android:versionCode="46" android:versionName="1.8.4">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
@@ -179,6 +179,11 @@
                 <data android:pathPattern=".*\\.ncm"/>
             </intent-filter>
         </activity>
+        <!-- 自家背屏歌词页：投到小米妙享背屏（非默认 display）全屏逐句显示 -->
+        <activity android:name="cc.yousj.ncm.RearLyricActivity" android:exported="false"
+            android:launchMode="singleInstance" android:excludeFromRecents="true"
+            android:taskAffinity="cc.yousj.ncmconverter.rear"
+            android:configChanges="orientation|screenSize|keyboardHidden|density"/>
         <service android:name="cc.yousj.ncm.PlaybackService" android:exported="false"
             android:foregroundServiceType="mediaPlayback"/>
         <provider android:name="cc.yousj.ncm.ApkProvider"

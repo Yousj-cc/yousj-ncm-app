@@ -9,6 +9,9 @@ import android.content.Intent;
 import android.media.AudioAttributes;
 import android.media.MediaMetadata;
 import android.media.MediaPlayer;
+import android.media.AudioManager;
+import android.media.audiofx.Equalizer;
+import android.media.audiofx.LoudnessEnhancer;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.graphics.Bitmap;
@@ -24,6 +27,7 @@ import android.os.Binder;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.view.Surface;
 
 import android.content.SharedPreferences;
 import org.json.JSONArray;
@@ -46,6 +50,14 @@ public class PlaybackService extends Service {
         public String videoId; public String coverUrl; public String album;
         public String sourceVideoId; // 在线歌保存到本地后的来源 videoId（本身是本地文件，不走在线流）
         public boolean extractedFromVideo = false; // 视频提取的音频（缓存文件，可保存到本地）
+        public boolean isVideo = false; // MP4 等视频文件本身：可看视频/只听背景音双模式（v1.8.4）
+        public boolean isVideoFile() {
+            if (isOnline() || isAv3a || extractedFromVideo) return false;
+            if (isVideo) return true;
+            String t = title == null ? "" : title;
+            String u = uri == null ? "" : Uri.decode(uri.toString());
+            return VideoAudio.isVideoName(t) || VideoAudio.isVideoName(u);
+        }
         public String playError = null; // 这首最近一次播不了的原因，行上标出来，播成功清掉
         public boolean invalid = false; // 文件被删/权限没了，行上标记不崩溃
         public String badReason = null; // 列表扫描检测出的损坏原因，非空=已损坏
@@ -96,7 +108,264 @@ public class PlaybackService extends Service {
     boolean restored = false;
 
     MediaPlayer player;
+    // MP4 双模式（v1.8.4）：同一个 MediaPlayer，看视频时挂界面 Surface 出画面，
+    // 只听音乐时摘掉 Surface，音频/进度都不中断；息屏/切后台 Surface 被系统
+    // 回收也只摘画面，音频走前台服务继续播。模式选择持久化。
+    public boolean videoWatchMode = true;
+    Surface videoSurface;
+    public int videoWidth = 0, videoHeight = 0;
+    public void setVideoSurface(Surface s) {
+        videoSurface = s;
+        applyVideoSurface();
+    }
+    public void setVideoWatchMode(boolean watch) {
+        videoWatchMode = watch;
+        getSharedPreferences("player", MODE_PRIVATE).edit()
+            .putBoolean("video_watch", watch).apply();
+        applyVideoSurface();
+        if (listener != null) listener.onChanged();
+    }
+    void applyVideoSurface() {
+        if (player == null) return;
+        Track t = current();
+        try {
+            player.setSurface(videoWatchMode && t != null && t.isVideoFile()
+                ? videoSurface : null);
+        } catch (Exception ignored) {}
+    }
     MediaSession session;
+    // 小米耳机专用音效（v1.7.1，v1.7.4 修音量变低）：开关持久化。
+    // v1.7.1 真机反馈开了音量更低、无提升，根因：Virtualizer 拉满 1000
+    // 把中心人声抵消、声场糊；厅堂混响 aux 送湿声压干声；EQ 全频段正增益
+    // 触发 HAL 防削波整体衰减；而响度只给了 +2dB 补不回来。
+    // v1.7.4 改法（用户补充：要音质清晰不糊、音量不降）：混响、Virtualizer
+    // 虚拟环绕、BassBoost 全部砍掉——这三样都是糊音质/吃音量的元凶；
+    // 只留干净 EQ（砍 250Hz 浑浊区、提人声与高频清晰度）+ 增益级
+    // DynamicsProcessing inputGain +4dB + Limiter 防削波（API 28+），
+    // 老系统回退 LoudnessEnhancer +7dB；音效优先级 0->100 压过系统音效抢控制。
+    // 音效挂在当前 MediaPlayer 的 audioSession 上，切歌新建 player 时自动重挂；
+    // 关开关立即释放全部音效，恢复原声。不改音频文件本身。
+    public boolean xiaomiFx = false;
+    public String xiaomiFxStatus = "";
+    Equalizer fxEq;
+    LoudnessEnhancer fxLoud;
+    int fxSessionId = -1; int fxGen = 0;
+    // v1.8.0 专属耳机适配：每型号一条曲线。频点 62/125/250/500/1k/2k/4k/8k/12k/16k，
+    // 数值 dB，末位为 LoudnessEnhancer 增益 mB。依据：旗舰哈曼调音只微调；
+    // 半入耳漏音低频弱补低频；入门入耳低频轰、250Hz 浑浊重砍；
+    // REDMI Buds 8 Pro 按机构频响 60Hz -4 贴目标曲线（EQ 粗粒度取 -3 防薄）。
+    // 全部增益克制（<=+1.8dB）+ EQ 峰值 <=+2dB，保留 v1.7.5 防滋啦。
+    public static final String[] EARPHONE_MODELS = {
+        "REDMI Buds 8 Pro","REDMI Buds 8","REDMI Buds 8 青春版","REDMI Buds 8 活力版",
+        "Xiaomi Buds 6","Xiaomi Buds 5 Pro","Xiaomi Buds 5","Xiaomi Buds 4 Pro",
+        "Xiaomi Buds 4","Xiaomi Buds 3 Pro","Xiaomi Buds 3",
+        "REDMI Buds 6 Pro","REDMI Buds 6","REDMI Buds 6 青春版","REDMI Buds 6 活力版",
+        "REDMI Buds 5 Pro","REDMI Buds 5","REDMI Buds 4 Pro","REDMI Buds 4",
+        "REDMI Buds 4 青春版","REDMI Buds 4 活力版","REDMI Buds 3","通用清晰"};
+    static final int[][] EARPHONE_CURVES = {
+        {-3,-1,-1,0,1,1,1,1,0,0,180}, // 8 Pro 机构60Hz-4
+        {-2,-1,-1,0,1,1,1,1,0,0,160}, // 8 低频偏多
+        {-1,-1,-2,-1,1,1,1,1,0,0,150}, // 8青春 入门轰
+        {2,1,-1,0,1,1,1,1,0,0,180},   // 8活力 半入耳补低
+        {0,0,-1,0,0,1,1,1,0,0,120},   // Buds6 三磁均衡微调
+        {0,0,-1,0,0,1,1,0,0,0,120},   // Buds5Pro 哈曼微调
+        {2,1,-1,0,0,1,1,1,0,0,170},   // Buds5 半入耳补低
+        {-1,0,-1,0,0,1,1,1,0,0,140},  // Buds4Pro
+        {2,1,-1,0,1,1,1,0,0,0,170},   // Buds4 半入耳
+        {-1,0,-1,0,1,1,1,1,0,0,140},  // Buds3Pro
+        {1,1,-1,0,1,1,1,1,0,0,160},   // Buds3
+        {-2,-1,-1,0,1,1,1,1,0,0,160}, // R6Pro 同轴低频多
+        {-1,-1,-1,0,1,1,1,1,0,0,150}, // R6
+        {-1,-1,-2,-1,1,1,1,1,0,0,150},// R6青春
+        {2,1,-1,0,1,1,1,0,0,0,180},   // R6活力 半入耳
+        {-2,-1,-1,0,1,1,1,1,0,0,150}, // R5Pro
+        {-1,-1,-2,0,1,1,1,1,0,0,150}, // R5
+        {-2,-1,-1,0,1,1,1,0,0,0,150}, // R4Pro 低频轰
+        {1,0,-1,0,1,1,1,1,0,0,160},   // R4 半入耳
+        {-1,-1,-2,-1,1,1,1,0,0,150},  // R4青春
+        {2,1,-1,0,1,1,0,0,0,0,180},   // R4活力 半入耳高频弱
+        {0,0,-2,-1,1,1,1,1,0,0,160},  // R3 老款浑浊
+        {0,0,-1,0,1,1,1,1,0,0,150}};  // 通用
+    public int earphoneModel = 0;
+    public String earphoneModelName() { return EARPHONE_MODELS[earphoneModel]; }
+    public String setEarphoneModel(int idx) {
+        if (idx < 0 || idx >= EARPHONE_MODELS.length) idx = 0;
+        earphoneModel = idx;
+        getSharedPreferences("player", MODE_PRIVATE).edit()
+            .putInt("earphone_model", idx).apply();
+        if (xiaomiFx) { releaseXiaomiFx(); applyXiaomiFx(); }
+        if (listener != null) listener.onChanged();
+        return "已切换专属适配：" + EARPHONE_MODELS[idx]
+            + (xiaomiFx ? "，曲线已生效" : "，打开耳机音效后生效");
+    }
+    boolean fxSpatialWeEnabled = false;
+
+    public boolean isXiaomiFx() { return xiaomiFx; }
+
+    public String setXiaomiFx(boolean on) {
+        xiaomiFx = on;
+        getSharedPreferences("player", MODE_PRIVATE).edit()
+            .putBoolean("xiaomi_fx", on).apply();
+        if (!on) {
+            releaseXiaomiFx();
+            setSpatializer(false);
+            xiaomiFxStatus = "小米耳机音效已关，恢复原声";
+        } else {
+            applyXiaomiFx();
+        }
+        if (listener != null) listener.onChanged();
+        return xiaomiFxStatus;
+    }
+
+    // 不做虚拟环绕/混响：糊音质。空间感交给用户耳机侧自己的空间音频。
+    void setSpatializer(boolean on) { }
+
+    void releaseXiaomiFx() {
+        fxGen++; // 作废一切待执行的延迟挂载/淡入步进，防旧挂载叠加
+        try { if (fxEq != null) fxEq.release(); } catch (Exception ignored) {}
+        try { if (fxLoud != null) fxLoud.release(); } catch (Exception ignored) {}
+        fxEq = null; fxLoud = null; fxSessionId = -1;
+    }
+
+    // v1.7.5：起播后延迟 500ms 再挂载并淡入。旧版在 prepare 前就挂
+    // DynamicsProcessing，起播瞬间参数突变爆音；单曲循环 seek 重播时
+    // 旧限幅器状态不清，第二遍起全程滋啦。现已砍 DynamicsProcessing，
+    // 只剩 EQ + LoudnessEnhancer，且每次挂载先释放旧的、单例防叠加。
+    void applyXiaomiFxDelayed() {
+        if (!xiaomiFx) return;
+        final int gen = ++fxGen;
+        syncHandler.postDelayed(() -> {
+            if (gen != fxGen || !xiaomiFx || player == null || !prepared) return;
+            applyXiaomiFx(gen);
+        }, 500);
+    }
+
+    // 目标 EQ 曲线（Hz -> dB）：清晰优先。250Hz 是浑浊区砍 1dB，
+    // 低频只微提不轰头，人声区（1-4kHz）和高频提亮；增益整体收敛，
+    // 全频段大正增益会让 HAL 为防削波把整链衰减，听感反而更小声；
+    // 响度提升交给后面的增益级 + 限幅器。
+    static final int[][] FX_CURVE = {
+        {62,0},{125,0},{250,-1},{500,0},{1000,1},
+        {2000,1},{4000,1},{8000,1},{12000,0},{16000,0}};
+    int fxGainDb(int freqHz) {
+        if (freqHz <= FX_CURVE[0][0]) return EARPHONE_CURVES[earphoneModel][0];
+        for (int i = 1; i < FX_CURVE.length; i++) {
+            if (freqHz <= FX_CURVE[i][0]) {
+                double t = (Math.log(freqHz) - Math.log(FX_CURVE[i-1][0]))
+                    / (Math.log(FX_CURVE[i][0]) - Math.log(FX_CURVE[i-1][0]));
+                int[] c = EARPHONE_CURVES[earphoneModel];
+                return (int) Math.round(c[i-1] + t * (c[i] - c[i-1]));
+            }
+        }
+        return EARPHONE_CURVES[earphoneModel][9];
+    }
+
+    void applyXiaomiFx() { applyXiaomiFxDelayed(); }
+
+    void applyXiaomiFx(final int gen) {
+        if (!xiaomiFx) return;
+        setSpatializer(true);
+        if (player == null) {
+            xiaomiFxStatus = "专属适配已开：" + earphoneModelName() + "，播放时自动生效";
+            return;
+        }
+        int sessionId;
+        try { sessionId = player.getAudioSessionId(); }
+        catch (Exception e) { xiaomiFxStatus = "小米耳机音效已开，下一首生效"; return; }
+        if (sessionId == fxSessionId && fxEq != null) return; // 同会话已挂，防叠加
+        try { if (fxEq != null) fxEq.release(); } catch (Exception ignored) {}
+        try { if (fxLoud != null) fxLoud.release(); } catch (Exception ignored) {}
+        fxEq = null; fxLoud = null; fxSessionId = sessionId;
+        int ok = 0;
+        // 优先级 100：压过系统/其他 App 在同一会话上的音效控制，
+        // 避免参数被系统音效覆盖或两条链互相打架导致衰减。
+        try {
+            fxEq = new Equalizer(100, sessionId);
+            short[] range = fxEq.getBandLevelRange();
+            final short[] target = new short[fxEq.getNumberOfBands()];
+            for (short b = 0; b < fxEq.getNumberOfBands(); b++) {
+                int freqHz = fxEq.getCenterFreq(b) / 1000;
+                int mb = fxGainDb(freqHz) * 100;
+                mb = Math.max(range[0], Math.min(range[1], mb));
+                target[b] = (short) mb;
+                fxEq.setBandLevel(b, (short) 0); // 淡入起点：参数不突变
+            }
+            fxEq.setEnabled(true); ok++;
+            final Equalizer eqRef = fxEq;
+            for (int step = 1; step <= 5; step++) {
+                final int st = step;
+                syncHandler.postDelayed(() -> {
+                    if (gen != fxGen || fxEq != eqRef) return;
+                    try {
+                        for (short b = 0; b < target.length; b++)
+                            eqRef.setBandLevel(b, (short) (target[b] * st / 5));
+                    } catch (Exception ignored) {}
+                }, st * 120L);
+            }
+        } catch (Exception ignored) {}
+        // 增益级 v1.7.5：砍 DynamicsProcessing（inputGain+4dB+硬限幅
+        // 是滋啦主因，实测 Billie Jean 源峰值已 +1.2dBFS，再叠 +6dB
+        // 限幅器 1.23% 采样在硬压）。只用 LoudnessEnhancer +1.5dB
+        // 并淡入，EQ 最高 +1dB，总增益约 +2.5dB，RMS 仍升约 +2dB
+        // 音量不降，峰值不进硬削波区。
+        try {
+            fxLoud = new LoudnessEnhancer(sessionId);
+            fxLoud.setTargetGain(0);
+            fxLoud.setEnabled(true); ok++;
+            final LoudnessEnhancer loudRef = fxLoud;
+            for (int step = 1; step <= 5; step++) {
+                final int st = step;
+                syncHandler.postDelayed(() -> {
+                    if (gen != fxGen || fxLoud != loudRef) return;
+                    try { loudRef.setTargetGain(EARPHONE_CURVES[earphoneModel][10] * st / 5); }
+                    catch (Exception ignored) {}
+                }, st * 120L);
+            }
+        } catch (Exception ignored) {}
+        xiaomiFxStatus = ok > 0
+            ? "专属适配已开：" + earphoneModelName() + "（防破音）"
+            : "小米耳机音效已开，但这台设备音效挂载失败";
+    }
+
+    // 小米背屏「沉浸式歌词」：背屏 com.xiaomi.subscreencenter 的音乐控件读
+    // MediaSession 元数据 android.media.metadata.LYRIC（整首 LRC 全文，含
+    // [offset:]），按 music_position 逐句同步。官方模板另有包名白名单
+    // （QQ音乐/网易云/酷狗/小米音乐），白名单外靠 REAREye 等模块放行或
+    // 用我们自己的背屏歌词页（RearLyricActivity）显示。机制出处：
+    // github.com/killerprojecte/REAREye 的 ImmersiveLyricApps/LyriconHook。
+    static final String META_LYRIC = "android.media.metadata.LYRIC";
+    static PlaybackService instance;
+    String rearLrc = null;
+    String rearLrcUri = null;
+    final List<Long> rearTimes = new ArrayList<>();
+    final List<String> rearTexts = new ArrayList<>();
+    String rearTitle = "", rearArtist = "";
+    long rearOffsetMs = 0;
+
+    /** PlayerActivity 歌词解析完（或切歌清空）时把整首歌词送进来。 */
+    public void setRearLyrics(String uri, String lrc,
+                              List<Long> times, List<String> texts, long offsetMs) {
+        rearLrcUri = uri;
+        rearLrc = (lrc == null || lrc.trim().isEmpty()) ? null : lrc;
+        rearTimes.clear(); rearTexts.clear();
+        if (times != null && texts != null) {
+            rearTimes.addAll(times); rearTexts.addAll(texts);
+        }
+        rearOffsetMs = offsetMs;
+        syncMediaState();
+    }
+    /** 当前句下标（背屏歌词页用），无歌词返回 -1。 */
+    public int rearLineIndex() {
+        if (rearTimes.isEmpty()) return -1;
+        long pos = getPosition() + rearOffsetMs;
+        int idx = -1;
+        for (int i = 0; i < rearTimes.size(); i++) {
+            long t = rearTimes.get(i);
+            if (t >= 0 && t <= pos) idx = i;
+            else if (t > pos) break;
+        }
+        return idx;
+    }
     Bitmap artBitmap; Uri artUri;
     final Handler syncHandler = new Handler(Looper.getMainLooper());
     final Runnable syncTicker = new Runnable() {
@@ -132,6 +401,7 @@ public class PlaybackService extends Service {
 
     @Override public void onCreate() {
         super.onCreate();
+        instance = this;
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null && Build.VERSION.SDK_INT >= 26) {
             NotificationChannel c = new NotificationChannel(CH, "Yousj 播放器", NotificationManager.IMPORTANCE_LOW);
@@ -147,6 +417,14 @@ public class PlaybackService extends Service {
             @Override public void onStop() { pause(); }
         });
         session.setActive(true);
+        xiaomiFx = getSharedPreferences("player", MODE_PRIVATE)
+            .getBoolean("xiaomi_fx", false);
+        earphoneModel = getSharedPreferences("player", MODE_PRIVATE)
+            .getInt("earphone_model", 0);
+        videoWatchMode = getSharedPreferences("player", MODE_PRIVATE)
+            .getBoolean("video_watch", true);
+        if (earphoneModel < 0 || earphoneModel >= EARPHONE_MODELS.length)
+            earphoneModel = 0;
         restoreState();
     }
 
@@ -166,6 +444,8 @@ public class PlaybackService extends Service {
                 if (t.sourceVideoId != null) o.put("sourceVideoId", t.sourceVideoId);
                 if (t.badReason != null) o.put("badReason", t.badReason);
                 if (t.isAv3a) o.put("isAv3a", true);
+                if (t.isVideo) o.put("isVideo", true);
+                if (t.extractedFromVideo) o.put("extractedFromVideo", true);
                 arr.put(o);
             }
             int pos = prepared ? getPosition() : savedPosition;
@@ -200,6 +480,8 @@ public class PlaybackService extends Service {
                     tr.sourceVideoId = o.optString("sourceVideoId", null);
                     tr.badReason = o.optString("badReason", null);
                     tr.isAv3a = o.optBoolean("isAv3a", false);
+                    tr.isVideo = o.optBoolean("isVideo", false);
+                    tr.extractedFromVideo = o.optBoolean("extractedFromVideo", false);
                     String vid = o.optString("videoId", "");
                     if (!vid.isEmpty()) {
                         tr.videoId = vid;
@@ -236,6 +518,15 @@ public class PlaybackService extends Service {
                 if (t.isOnline()) {
                     if (t.invalid || t.badReason != null) { t.invalid = false; t.badReason = null; changed = true; }
                     continue; // 在线曲没有本地文件可验
+                }
+                if (t.isVideoFile()) {
+                    // 视频文件可能几百 MB，不能走 AudioCheck 整读；只确认文件还在，
+                    // 能不能播由 MediaPlayer 说了算（播不了走解码兜底/报错）
+                    boolean gone = "file".equals(t.uri.getScheme())
+                        && !new File(t.uri.getPath()).exists();
+                    if (t.invalid != gone) { t.invalid = gone; changed = true; }
+                    if (!gone && t.badReason != null) { t.badReason = null; changed = true; }
+                    continue;
                 }
                 AudioCheck.Result chk = AudioCheck.checkUri(this, t.uri, t.title);
                 // 自动识别三维声：标徽章，清掉旧版误报的损坏/找不到轨道
@@ -328,7 +619,7 @@ public class PlaybackService extends Service {
         try {
             String title = t != null ? t.title : "Yousj 播放器";
             String artist = t != null && t.artist != null ? t.artist : "";
-            String clean = title.replaceAll("(?i)\\.(mp3|flac|wav|m4a|mp4|ogg|opus|webm|ncm)$", "");
+            String clean = title.replaceAll("(?i)\\.(mp3|flac|wav|m4a|mp4|mov|mkv|m4v|3gp|ogg|opus|webm|ncm)$", "");
             int sep = clean.indexOf(" - ");
             if (sep > 0) {
                 if (artist.isEmpty()) artist = clean.substring(0, sep);
@@ -344,6 +635,19 @@ public class PlaybackService extends Service {
             // 永远显式给封面：有真封面给真封面，没有给占位图，清掉上一首残留
             mb.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, currentArt(t));
             mb.putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, currentArt(t));
+            mb.putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, title);
+            mb.putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, artist);
+            rearTitle = title; rearArtist = artist;
+            // 背屏沉浸式歌词：整首 LRC 塞进小米读的 LYRIC 元数据。
+            // 只给当前这首的歌词，切歌没查到新词前不串上一首。
+            if (rearLrc != null && t != null && rearLrcUri != null
+                    && rearLrcUri.equals(t.uri.toString())) {
+                mb.putString(META_LYRIC, rearLrc);
+                int li = rearLineIndex();
+                if (li >= 0 && li < rearTexts.size())
+                    mb.putString(MediaMetadata.METADATA_KEY_DISPLAY_DESCRIPTION,
+                        rearTexts.get(li));
+            }
             session.setMetadata(mb.build());
             // 准备中报 BUFFERING 不是 PAUSED，免得岛上播着却显示已暂停
             int state = (loading || buffering) ? PlaybackState.STATE_BUFFERING
@@ -374,6 +678,10 @@ public class PlaybackService extends Service {
                         if (m.artist != null && !m.artist.isEmpty()) t.artist = m.artist;
                     }
                 } catch (Exception ignored) {}
+            } else if (t.isVideoFile()) {
+                byte[] frame = VideoAudio.coverFrame(PlaybackService.this, t.uri);
+                if (frame != null)
+                    bmp = BitmapFactory.decodeByteArray(frame, 0, frame.length);
             } else {
                 MediaMetadataRetriever r = new MediaMetadataRetriever();
                 try {
@@ -704,6 +1012,7 @@ public class PlaybackService extends Service {
         if (i < 0 || i >= playlist.size()) return;
         if (!keepRetry) { onlineRetry = 0; fallbackTried = false; streamPartFile = null; streamDecodeDone = true; pendingSeekMs = -1; }
         index = i; error = null; prepared = false;
+        videoWidth = 0; videoHeight = 0;
         loading = autoplay; buffering = false; bufferPercent = -1;
         savedPosition = seekMs;
         final int gen = ++generation; // 先升代次，旧 player 的迟到回调全部作废
@@ -733,8 +1042,15 @@ public class PlaybackService extends Service {
         try { startForeground(NOTI_ID, buildNotification()); } catch (Exception ignored) {}
         notifyChanged();
         if (t.isOnline()) {
-            // 流地址现拼，不用存下来的任何直链
-            startPlayer(t, Uri.parse(t.streamUrl(onlineRetry)), gen, autoplay, seekMs);
+            // 播过的在线歌本地有缓存就直接播文件，秒出声不联网；
+            // 没缓存才走大阪流，播上后后台把整首下进本地缓存。
+            File oc = onlineCacheFile(t.videoId);
+            if (oc != null && oc.isFile() && oc.length() > 10000) {
+                oc.setLastModified(System.currentTimeMillis());
+                startPlayer(t, Uri.fromFile(oc), gen, autoplay, seekMs);
+            } else {
+                startPlayer(t, Uri.parse(t.streamUrl(onlineRetry)), gen, autoplay, seekMs);
+            }
         } else if (t.isNcm() || t.isEncrypted() || t.isAv3a) {
             resolveNcmAsync(t, gen, autoplay, seekMs);
         } else {
@@ -824,6 +1140,7 @@ public class PlaybackService extends Service {
     void startPlayer(final Track t, Uri playUri, final int gen, final boolean autoplay, final int seekMs) {
         final MediaPlayer mp = new MediaPlayer();
         player = mp;
+        // 音效不在 prepare 前挂（起播爆音），prepared 起播后延迟淡入挂载
         mp.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
         mp.setAudioAttributes(new AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -861,14 +1178,23 @@ public class PlaybackService extends Service {
             if (autoplay) {
                 try { p.start(); playing = true; } catch (Exception e) { playing = false; }
             } else playing = false;
+            try {
+                int vw = p.getVideoWidth(), vh = p.getVideoHeight();
+                if (vw > 0 && vh > 0) { videoWidth = vw; videoHeight = vh; }
+            } catch (Exception ignored) {}
+            applyVideoSurface();
+            applyXiaomiFxDelayed();
             prefetchNextOnline();
+            cacheOnlineAsync(t);
             notifyChanged();
         });
         mp.setOnCompletionListener(p -> {
             if (gen != generation || p != player) return;
             playing = false; loading = false; buffering = false; savedPosition = 0;
             if (loopMode == 2) {
+                releaseXiaomiFx(); // 循环重播先释放旧音效，防状态残留/叠加滋啦
                 try { p.seekTo(0); p.start(); playing = true; } catch (Exception ignored) {}
+                applyXiaomiFxDelayed();
                 notifyChanged();
             } else if (index + 1 < playlist.size()) playAt(index + 1);
             else if (loopMode == 1 && !playlist.isEmpty()) playAt(0);
@@ -908,7 +1234,19 @@ public class PlaybackService extends Service {
                 : "这首播不了（文件损坏或格式不支持，错误码 " + what + "/" + extra + "），换一首或换个文件试试");
             return true;
         });
+        mp.setOnVideoSizeChangedListener((p, w, h) -> {
+            if (gen != generation || p != player) return;
+            if (w > 0 && h > 0 && (w != videoWidth || h != videoHeight)) {
+                videoWidth = w; videoHeight = h;
+                if (listener != null) listener.onChanged();
+            }
+        });
         try {
+            // 看视频模式：prepare 前就挂上界面 Surface，画面和背景音一起出；
+            // 只听模式不挂，纯音频播（切模式只摘/挂 Surface，不重启播放器）
+            if (t.isVideoFile() && videoWatchMode && videoSurface != null) {
+                try { mp.setSurface(videoSurface); } catch (Exception ignored) {}
+            }
             String scheme = playUri.getScheme();
             if ("http".equals(scheme) || "https".equals(scheme)) {
                 java.util.Map<String, String> headers = new java.util.HashMap<>();
@@ -931,19 +1269,29 @@ public class PlaybackService extends Service {
         notifyChanged();
     }
 
-    // 在线预取下一首：当前这首播上后就让大阪后台把下一首解析+下载进缓存，
-    // 切歌/自动下一首时直接供流，不用再等解析。失败静默，播时正常走。
-    String lastPrefetchedId = null;
+    // 在线预取接下来三首：当前这首播上后就让大阪后台把后面几首
+    // 解析+下载进缓存，切歌/自动下一首时直接供流。失败静默，播时正常走。
+    final java.util.Set<String> prefetchedIds =
+        java.util.Collections.synchronizedSet(new java.util.HashSet<>());
     void prefetchNextOnline() {
         if (playlist.isEmpty() || index < 0) return;
-        int n = index + 1;
-        if (n >= playlist.size()) n = loopMode == 1 ? 0 : -1;
-        if (n < 0 || n == index) return;
-        Track next = playlist.get(n);
-        if (!next.isOnline() || next.videoId.equals(lastPrefetchedId)) return;
-        lastPrefetchedId = next.videoId;
-        final String url = MainActivity.API_BASE + "/ytmusic/prefetch?ids="
-            + Uri.encode(next.videoId);
+        StringBuilder ids = new StringBuilder();
+        for (int k = 1; k <= 3; k++) {
+            int n = index + k;
+            if (n >= playlist.size()) {
+                if (loopMode != 1) break;
+                n = n % playlist.size();
+            }
+            if (n == index) continue;
+            Track next = playlist.get(n);
+            if (!next.isOnline() || !prefetchedIds.add(next.videoId)) continue;
+            File oc = onlineCacheFile(next.videoId);
+            if (oc != null && oc.isFile() && oc.length() > 10000) continue;
+            if (ids.length() > 0) ids.append(",");
+            ids.append(Uri.encode(next.videoId));
+        }
+        if (ids.length() == 0) return;
+        final String url = MainActivity.API_BASE + "/ytmusic/prefetch?ids=" + ids;
         new Thread(() -> {
             try {
                 java.net.HttpURLConnection c = (java.net.HttpURLConnection)
@@ -954,6 +1302,69 @@ public class PlaybackService extends Service {
                 c.disconnect();
             } catch (Exception ignored) {}
         }).start();
+    }
+
+    // 在线歌本地缓存：播上后后台整首下载到 cacheDir/online-cache，
+    // 下次播同一首直接播文件。总量上限 600MB，超了删最久没播的。
+    File onlineCacheFile(String videoId) {
+        if (videoId == null || videoId.isEmpty()) return null;
+        File dir = new File(getCacheDir(), "online-cache");
+        return new File(dir, videoId.replaceAll("[^A-Za-z0-9_-]", "_") + ".m4a");
+    }
+
+    final java.util.Set<String> cachingIds =
+        java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+    void cacheOnlineAsync(final Track t) {
+        if (t == null || !t.isOnline()) return;
+        final File oc = onlineCacheFile(t.videoId);
+        if (oc == null || (oc.isFile() && oc.length() > 10000)) return;
+        if (!cachingIds.add(t.videoId)) return;
+        new Thread(() -> {
+            File tmp = new File(oc.getParentFile(), oc.getName() + ".part");
+            try {
+                oc.getParentFile().mkdirs();
+                java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                    new java.net.URL(t.streamUrl()).openConnection();
+                c.setConnectTimeout(15000);
+                c.setReadTimeout(60000);
+                c.setRequestProperty("User-Agent", AppVersion.userAgent(this));
+                if (c.getResponseCode() != 200) throw new Exception("http");
+                try (InputStream is = c.getInputStream();
+                     OutputStream os = new FileOutputStream(tmp)) {
+                    byte[] buf = new byte[262144]; int n;
+                    while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
+                }
+                c.disconnect();
+                if (tmp.length() > 10000) {
+                    if (oc.exists()) oc.delete();
+                    tmp.renameTo(oc);
+                    pruneOnlineCache();
+                } else tmp.delete();
+            } catch (Exception ignored) {
+                tmp.delete();
+            } finally {
+                cachingIds.remove(t.videoId);
+            }
+        }).start();
+    }
+
+    void pruneOnlineCache() {
+        try {
+            File dir = new File(getCacheDir(), "online-cache");
+            File[] fs = dir.listFiles((d, n) -> n.endsWith(".m4a"));
+            if (fs == null) return;
+            long total = 0;
+            for (File f : fs) total += f.length();
+            long cap = 600L * 1024 * 1024;
+            if (total <= cap) return;
+            java.util.Arrays.sort(fs, (a, b) ->
+                Long.compare(a.lastModified(), b.lastModified()));
+            for (File f : fs) {
+                if (total <= cap) break;
+                total -= f.length();
+                f.delete();
+            }
+        } catch (Exception ignored) {}
     }
 
     public void toggle() {
@@ -1036,6 +1447,7 @@ public class PlaybackService extends Service {
     }
 
     void releasePlayer() {
+        releaseXiaomiFx();
         if (player != null) {
             try { player.stop(); } catch (Exception ignored) {}
             try { player.release(); } catch (Exception ignored) {}
@@ -1051,7 +1463,7 @@ public class PlaybackService extends Service {
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder b = Build.VERSION.SDK_INT >= 26
             ? new Notification.Builder(this, CH) : new Notification.Builder(this);
-        String nTitle = t != null ? t.title.replaceAll("(?i)\\.(mp3|flac|wav|m4a|mp4|ogg|opus|webm|ncm)$", "") : "Yousj 播放器";
+        String nTitle = t != null ? t.title.replaceAll("(?i)\\.(mp3|flac|wav|m4a|mp4|mov|mkv|m4v|3gp|ogg|opus|webm|ncm)$", "") : "Yousj 播放器";
         b.setContentTitle(nTitle)
          .setContentText(error != null && !playing && !loading ? error
              : (t != null && t.artist != null && !t.artist.isEmpty() ? t.artist + " · " : "")

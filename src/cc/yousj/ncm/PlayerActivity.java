@@ -46,6 +46,9 @@ import android.text.TextWatcher;
 import android.text.style.ForegroundColorSpan;
 import android.text.style.StyleSpan;
 import android.view.ViewOutlineProvider;
+import android.view.Surface;
+import android.view.TextureView;
+import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -94,14 +97,23 @@ public class PlayerActivity extends Activity {
     static final int LINE = Color.parseColor("#332e1d");
     static final int ERR = Color.parseColor("#e08a6d");
     static final int REQ_PICK = 2001;
+    static final int REQ_PICK_EXTRACT = 2002; // 视频提取音频专用（与添加视频播放分开）
 
     PlaybackService svc;
     boolean bound = false;
     DiscView disc;
     ObjectAnimator spin;
+    // MP4 双模式（v1.8.4）：看视频时 TextureView 占唱片位出画面，
+    // 只听音乐时切回唱片界面；Surface 挂/摘在 PlaybackService，音频不断
+    FrameLayout videoBox;
+    TextureView videoView;
+    LinearLayout videoModeRow;
+    Button watchBtn, listenBtn;
     TextView titleTv, artistTv, stateTv, posTv, durTv, countTv;
     ControlView playBtn;
     Button loopBtn;
+    Button xiaomiFxBtn;
+    Button earphoneModelBtn;
     SeekBar seek;
     LinearLayout listBox;
     boolean seeking = false;
@@ -264,9 +276,15 @@ public class PlayerActivity extends Activity {
         brandBox.addView(tv("Yousj 播放器", 15, INK, true));
         brandBox.addView(tv(AppVersion.label(this) + " · 本地 / 在线 · NCM 直接播 · MP4", 11, MUTED, false));
         head.addView(brandBox, new LinearLayout.LayoutParams(0, -2, 1f));
-        Button videoBtn = pillBtn("🎬 视频提取", AMBER);
-        videoBtn.setOnClickListener(v ->
-            FilePicker.pickFiles(this, REQ_PICK, new String[]{"video/*"}));
+        Button videoBtn = pillBtn("🎬 视频", AMBER);
+        videoBtn.setOnClickListener(v -> new AlertDialog.Builder(this)
+            .setTitle("视频（MP4 等）")
+            .setItems(new String[]{"添加视频播放（可看视频 / 只听背景音）",
+                    "提取音频进播放列表"}, (d, which) ->
+                FilePicker.pickFiles(this,
+                    which == 0 ? REQ_PICK : REQ_PICK_EXTRACT,
+                    new String[]{"video/*"}))
+            .setNegativeButton("取消", null).show());
         LinearLayout.LayoutParams vbLp = new LinearLayout.LayoutParams(-2, dp(38));
         vbLp.rightMargin = dp(8);
         head.addView(videoBtn, vbLp);
@@ -299,6 +317,57 @@ public class PlayerActivity extends Activity {
         spin.setDuration(18000);
         spin.setRepeatCount(ValueAnimator.INFINITE);
         spin.setInterpolator(new LinearInterpolator());
+
+        // 视频画面区：与唱片同位，看视频模式显示、只听模式隐藏
+        videoBox = new FrameLayout(this);
+        videoBox.setBackground(bg(Color.BLACK, 18, LINE, 1));
+        videoBox.setClipToOutline(true);
+        videoBox.setOutlineProvider(new ViewOutlineProvider() {
+            @Override public void getOutline(View view, android.graphics.Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(18));
+            }
+        });
+        videoView = new TextureView(this);
+        videoView.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            @Override public void onSurfaceTextureAvailable(
+                    android.graphics.SurfaceTexture st, int w, int h) {
+                if (svc != null) svc.setVideoSurface(new Surface(st));
+            }
+            @Override public void onSurfaceTextureSizeChanged(
+                    android.graphics.SurfaceTexture st, int w, int h) {}
+            @Override public boolean onSurfaceTextureDestroyed(
+                    android.graphics.SurfaceTexture st) {
+                // 切后台/息屏画面 Surface 被回收：只摘画面，背景音继续播
+                if (svc != null) svc.setVideoSurface(null);
+                return true;
+            }
+            @Override public void onSurfaceTextureUpdated(
+                    android.graphics.SurfaceTexture st) {}
+        });
+        videoBox.addView(videoView, new FrameLayout.LayoutParams(-1, -1));
+        videoBox.setVisibility(View.GONE);
+        LinearLayout.LayoutParams videoLp = new LinearLayout.LayoutParams(-1, dp(220));
+        videoLp.topMargin = dp(14);
+        root.addView(videoBox, videoLp);
+        // 看视频 / 只听音乐切换（当前是视频文件才显示）
+        videoModeRow = new LinearLayout(this);
+        videoModeRow.setOrientation(LinearLayout.HORIZONTAL);
+        videoModeRow.setBackground(bg(CARD, 14, LINE, 1));
+        videoModeRow.setPadding(dp(4), dp(4), dp(4), dp(4));
+        watchBtn = segBtn("🎬 看视频");
+        watchBtn.setOnClickListener(v -> {
+            if (svc != null) { svc.setVideoWatchMode(true); refresh(); }
+        });
+        listenBtn = segBtn("🎧 只听音乐");
+        listenBtn.setOnClickListener(v -> {
+            if (svc != null) { svc.setVideoWatchMode(false); refresh(); }
+        });
+        videoModeRow.addView(watchBtn, new LinearLayout.LayoutParams(0, dp(42), 1f));
+        LinearLayout.LayoutParams listenLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        listenLp.leftMargin = dp(4);
+        videoModeRow.addView(listenBtn, listenLp);
+        videoModeRow.setVisibility(View.GONE);
+        root.addView(videoModeRow, mt(12));
 
         // 歌名 / 歌手 / 状态
         titleTv = tv("还没选歌", 22, INK, true);
@@ -391,6 +460,32 @@ public class PlayerActivity extends Activity {
         psLp.leftMargin = dp(10);
         loopRow.addView(playerSaveBtn, psLp);
         root.addView(loopRow, mt(16));
+
+        // 小米耳机专用开关：开启音效拉满 + 3D 环绕（v1.7.1）
+        LinearLayout fxRow = new LinearLayout(this);
+        fxRow.setGravity(Gravity.CENTER);
+        xiaomiFxBtn = pillBtn("🎧 小米耳机：关", MUTED);
+        xiaomiFxBtn.setOnClickListener(v -> {
+            if (svc == null) { toast("播放器还没准备好，稍等一下"); return; }
+            toast(svc.setXiaomiFx(!svc.isXiaomiFx()));
+            refresh();
+        });
+        fxRow.addView(xiaomiFxBtn, new LinearLayout.LayoutParams(-2, dp(40)));
+        earphoneModelBtn = pillBtn("型号：REDMI Buds 8 Pro ▾", MUTED);
+        earphoneModelBtn.setOnClickListener(v -> {
+            if (svc == null) { toast("播放器还没准备好，稍等一下"); return; }
+            new AlertDialog.Builder(this)
+                .setTitle("选择耳机型号（专属适配）")
+                .setSingleChoiceItems(PlaybackService.EARPHONE_MODELS,
+                    svc.earphoneModel, (d, which) -> {
+                    toast(svc.setEarphoneModel(which));
+                    d.dismiss(); refresh();
+                }).setNegativeButton("取消", null).show();
+        });
+        LinearLayout.LayoutParams emLp = new LinearLayout.LayoutParams(-2, dp(40));
+        emLp.leftMargin = dp(8);
+        fxRow.addView(earphoneModelBtn, emLp);
+        root.addView(fxRow, mt(10));
 
 
         // 歌词双版：云端歌词（LRCLIB/网易云）/ 模型识别（大阪 Whisper），独立缓存与校准
@@ -731,7 +826,15 @@ public class PlayerActivity extends Activity {
         }
         String title = it.getStringExtra("title");
         if (title == null) title = queryName(u);
-        if (VideoAudio.isVideoName(title)) { extractVideoToPlaylist(u); return; }
+        if (VideoAudio.isVideoName(title)) {
+            PlaybackService.Track vt = new PlaybackService.Track(u, title);
+            vt.isVideo = true;
+            List<PlaybackService.Track> one = new ArrayList<>();
+            one.add(vt);
+            svc.addTracks(one, true);
+            toast("已添加视频，可切换看视频 / 只听音乐");
+            return;
+        }
         for (int i = 0; i < svc.playlist.size(); i++) {
             if (svc.playlist.get(i).uri.toString().equals(u.toString())) { svc.playAt(i); return; }
         }
@@ -749,22 +852,40 @@ public class PlayerActivity extends Activity {
 
     @Override protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
-        if (req != REQ_PICK || res != RESULT_OK || data == null || svc == null) return;
+        if ((req != REQ_PICK && req != REQ_PICK_EXTRACT)
+                || res != RESULT_OK || data == null || svc == null) return;
         List<PlaybackService.Track> tracks = new ArrayList<>();
         List<Uri> videos = new ArrayList<>();
         if (data.getClipData() != null) {
             for (int i = 0; i < data.getClipData().getItemCount(); i++) {
                 Uri u = data.getClipData().getItemAt(i).getUri();
                 grant(u);
-                if (VideoAudio.isVideoName(queryName(u))) videos.add(u);
-                else tracks.add(new PlaybackService.Track(u, queryName(u)));
+                if (req == REQ_PICK_EXTRACT && VideoAudio.isVideoName(queryName(u)))
+                    videos.add(u);
+                else {
+                    PlaybackService.Track tr =
+                        new PlaybackService.Track(u, queryName(u));
+                    tr.isVideo = VideoAudio.isVideoName(queryName(u));
+                    tracks.add(tr);
+                }
             }
         } else if (data.getData() != null) {
-            grant(data.getData());
-            if (VideoAudio.isVideoName(queryName(data.getData()))) videos.add(data.getData());
-            else tracks.add(new PlaybackService.Track(data.getData(), queryName(data.getData())));
+            Uri u = data.getData();
+            grant(u);
+            if (req == REQ_PICK_EXTRACT && VideoAudio.isVideoName(queryName(u)))
+                videos.add(u);
+            else {
+                PlaybackService.Track tr = new PlaybackService.Track(u, queryName(u));
+                tr.isVideo = VideoAudio.isVideoName(queryName(u));
+                tracks.add(tr);
+            }
         }
-        if (!tracks.isEmpty()) svc.addTracks(tracks, svc.current() == null);
+        boolean hasVideo = false;
+        for (PlaybackService.Track tr : tracks) if (tr.isVideo) hasVideo = true;
+        // 导入了视频就直接播它（默认看视频模式，可切只听）；纯音频保持旧行为
+        if (!tracks.isEmpty())
+            svc.addTracks(tracks, hasVideo || svc.current() == null);
+        if (hasVideo) toast("已添加视频，可切换看视频 / 只听音乐");
         for (Uri v : videos) extractVideoToPlaylist(v);
         refresh();
     }
@@ -1428,6 +1549,7 @@ public class PlayerActivity extends Activity {
             ? "模型识别 · 本地缓存"
             : lyricSource(mode).label + " · 本地缓存") + durDiffWarn(savedDiff));
         rebuildLyricsSeg();
+        maybeTranslateLyrics(key, mode, cached);
         return true;
     }
 
@@ -1646,8 +1768,10 @@ public class PlayerActivity extends Activity {
                     lyricsFoundSources.add(mode);
                     lyricsLoaded = true;
                     lyricsFailAt = 0;
-                    if (mode.equals(lyricsMode))
+                    if (mode.equals(lyricsMode)) {
                         showLyrics(fr[0], fr[1] + durDiffWarn(fdiff));
+                        maybeTranslateLyrics(key, mode, fr[0]);
+                    }
                 } else {
                     android.widget.Toast.makeText(this,
                         lyricSource(mode).label + "这次没查到，保留原来的歌词",
@@ -1663,6 +1787,114 @@ public class PlayerActivity extends Activity {
                 styleLyricsSeg();
             });
         }).start();
+    }
+
+    // YT Music / LRCLIB 歌词自动翻译成中文：原文先显示不卡播放，
+    // 译文回来后并到每行下面（原文\\n译文，与网易云翻译同格式）并写回缓存，
+    // 第二次打开直接带译文。已是中文/已带译文/翻译失败都降级原文。
+    final java.util.Set<String> translateAttempted =
+        java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+
+    void maybeTranslateLyrics(final String key, final String mode, String lrcIn) {
+        if (true) return; // 歌词翻译已取消（2026-12-23 用户亲订），只显示原文
+        if (!"cloud-ytmusic".equals(mode) && !"cloud-lrclib".equals(mode)) return;
+        if (lrcIn == null || lrcIn.trim().isEmpty()) return;
+        if (lrcIn.contains("[tr:v2]")) return; // 已是整首语境新译文
+        // 旧版逐行机翻译文（无 v2 标记）剥掉重译，不然看到的还是果酱版
+        String stripped = lrcIn.replaceAll("\\\\n[^\\n]*", "");
+        final String lrc = stripped;
+        PlaybackService.Track cur = svc != null ? svc.current() : null;
+        final String[] sa = cur != null ? songArtistOf(cur) : new String[]{"", ""};
+        // 提取每行纯文本（去时间戳），整体中文占比高就不用译
+        final java.util.List<String> texts = new ArrayList<>();
+        int cjk = 0, letters = 0;
+        for (String raw : lrc.split("\\r?\\n")) {
+            String text = raw.replaceAll("^\\s*(\\[[^\\]]*\\])+", "").trim();
+            texts.add(text);
+            cjk += countCjk(text);
+            for (char ch : text.toCharArray()) if (Character.isLetter(ch)) letters++;
+        }
+        if (letters == 0 || (double) cjk / letters > 0.5) return;
+        String attemptKey = key + "|" + mode;
+        if (!translateAttempted.add(attemptKey)) return;
+        lyricsStatus.setText(lyricsStatus.getText() + " · 正在整首重译（文艺版）…");
+        new Thread(() -> {
+            try {
+                org.json.JSONArray arr = new org.json.JSONArray();
+                for (String t : texts) arr.put(t);
+                org.json.JSONObject req = new org.json.JSONObject();
+                req.put("lines", arr);
+                req.put("title", sa[0]);
+                req.put("artist", sa[1]);
+                req.put("version", 2);
+                // 整首翻译可能几分钟，长连接被掐就重试：服务端译完会缓存，重试秒回
+                String body = null;
+                for (int attempt = 0; attempt < 3 && body == null; attempt++) {
+                    if (attempt > 0) Thread.sleep(20000);
+                    body = httpPostJson(MainActivity.API_BASE
+                        + "/ytmusic/translate", req.toString());
+                }
+                if (body == null) throw new Exception("no body");
+                org.json.JSONObject o = new JSONObject(body);
+                org.json.JSONArray trs = o.optJSONArray("translations");
+                if (!o.optBoolean("ok") || trs == null) throw new Exception("bad resp");
+                StringBuilder out = new StringBuilder();
+                String[] rawLines = lrc.split("\\r?\\n", -1);
+                int any = 0;
+                for (int i = 0; i < rawLines.length; i++) {
+                    String raw = rawLines[i];
+                    String tr = i < trs.length() ? trs.optString(i, "").trim() : "";
+                    if (!tr.isEmpty() && !tr.equals(texts.get(i))) {
+                        raw = raw + "\\n" + tr;
+                        any++;
+                    }
+                    out.append(raw);
+                    if (i < rawLines.length - 1) out.append("\n");
+                }
+                if (any == 0) throw new Exception("empty translation");
+                final String merged = "[tr:v2]\n" + out.toString();
+                saveLyricsCache(lyricsCacheFile(key, mode), merged);
+                runOnUiThread(() -> {
+                    if (key.equals(lyricsUri) && mode.equals(lyricsMode))
+                        showLyrics(merged, lyricSource(mode).label
+                            + " · 含中文翻译（整首文艺版）");
+                });
+            } catch (Exception e) {
+                translateAttempted.remove(attemptKey); // 下次打开可重试
+                runOnUiThread(() -> {
+                    if (key.equals(lyricsUri) && mode.equals(lyricsMode))
+                        lyricsStatus.setText(lyricsStatus.getText()
+                            .toString().replace(" · 正在整首重译（文艺版）…",
+                                " · 翻译失败，先显示原文"));
+                });
+            }
+        }).start();
+    }
+
+    static int countCjk(String s) {
+        int n = 0;
+        for (char ch : s.toCharArray()) if (ch >= 0x4e00 && ch <= 0x9fff) n++;
+        return n;
+    }
+
+    String httpPostJson(String url, String json) {
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(900000); // 整首语境翻译本地模型可能要几分钟，原文先显示不卡播放
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            c.setRequestProperty("User-Agent", AppVersion.userAgent(this));
+            try (OutputStream os = c.getOutputStream()) {
+                os.write(json.getBytes(StandardCharsets.UTF_8));
+            }
+            int code = c.getResponseCode();
+            String body = new String(readAll(code >= 200 && code < 300
+                ? c.getInputStream() : c.getErrorStream()), StandardCharsets.UTF_8);
+            c.disconnect();
+            return code >= 200 && code < 300 ? body : null;
+        } catch (Exception e) { return null; }
     }
 
     // 网易云兜底：搜歌名+歌手核对一致才取词；有中文翻译（tlyric）就并到每行下面
@@ -1719,7 +1951,7 @@ public class PlayerActivity extends Activity {
             boolean hasTrans = tlyric != null && !tlyric.trim().isEmpty();
             if (hasTrans) lrc = mergeTranslation(lrc, tlyric);
             return new String[]{lrc, hasTrans
-                ? "网易云（含中文翻译）" : "网易云",
+                ? "网易云" : "网易云",
                 String.valueOf(bestDiff)};
         } catch (Exception e) { return null; }
     }
@@ -1781,6 +2013,7 @@ public class PlayerActivity extends Activity {
         if (old >= 0) applyLyricLineStyle(old);
         if (svc != null) updateLyricHighlight(
             (int) (svc.getPosition() + lyricTotalOffsetMs()));
+        pushRearLyrics(); // 同步给小米背屏沉浸式歌词 + 自家背屏页
     }
 
     // 模型识别（纯模型，不再先查 LRCLIB）：本地歌上传文件，在线歌报 videoId
@@ -1854,12 +2087,9 @@ public class PlayerActivity extends Activity {
                             + "\"\r\nContent-Type: application/octet-stream\r\n\r\n")
                             .getBytes(StandardCharsets.UTF_8));
                         byte[] buf = new byte[262144];
-                        long sent = 0; int n;
+                        int n;
                         while ((n = in.read(buf)) > 0) {
-                            sent += n;
-                            if (sent > 80L * 1024 * 1024)
-                                throw new Exception("文件超过 80MB");
-                            os.write(buf, 0, n);
+                            os.write(buf, 0, n); // 流式上传，不设大小上限
                         }
                         os.write(("\r\n--" + boundary + "--\r\n")
                             .getBytes(StandardCharsets.UTF_8));
@@ -1929,7 +2159,66 @@ public class PlayerActivity extends Activity {
     }
 
 
+    // 背屏歌词：把当前解析好的逐句歌词送进 PlaybackService，
+    // 由它塞进 MediaSession 的 LYRIC 元数据给小米背屏读；
+    // 自家背屏页（RearLyricActivity）也读同一份。
+    void pushRearLyrics() {
+        if (svc == null) return;
+        PlaybackService.Track t = svc.current();
+        String uri = t != null ? t.uri.toString() : null;
+        if (lyricTimes.isEmpty()) {
+            svc.setRearLyrics(uri, null, null, null, 0);
+            return;
+        }
+        long off = lyricTotalOffsetMs();
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < lyricTimes.size(); i++) {
+            long ms = lyricTimes.get(i);
+            if (ms < 0) continue;
+            long adj = Math.max(0, ms - off); // 校准烘进时间戳，背屏不用再算
+            sb.append(String.format(java.util.Locale.ROOT, "[%02d:%02d.%02d]",
+                adj / 60000, (adj % 60000) / 1000, (adj % 1000) / 10));
+            sb.append(lyricTexts.get(i).replace("\n", " ")).append("\n");
+        }
+        svc.setRearLyrics(uri, sb.toString(),
+            new ArrayList<>(lyricTimes), new ArrayList<>(lyricTexts), off);
+    }
+
+    // 打开自家背屏歌词页：小米背屏是 displayId 1，把歌词页投到那块屏。
+    // 官方沉浸式歌词模板有包名白名单，我们不在名单里，所以自己做一页
+    // 保证能显示；LYRIC 元数据同时已送出，白名单放行后官方模板也能读。
+    void openRearLyrics() {
+        try {
+            android.hardware.display.DisplayManager dm =
+                (android.hardware.display.DisplayManager)
+                    getSystemService(DISPLAY_SERVICE);
+            int rearId = -1;
+            if (dm != null) for (android.view.Display d : dm.getDisplays()) {
+                if (d.getDisplayId() != android.view.Display.DEFAULT_DISPLAY) {
+                    rearId = d.getDisplayId(); break;
+                }
+            }
+            if (rearId < 0) {
+                toast("没检测到背屏，这台机器可能没有第二块屏");
+                return;
+            }
+            pushRearLyrics();
+            android.app.ActivityOptions opt = android.app.ActivityOptions.makeBasic();
+            opt.setLaunchDisplayId(rearId);
+            startActivity(new Intent(this, RearLyricActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_MULTIPLE_TASK), opt.toBundle());
+            toast("歌词已投到背屏，翻过来看");
+        } catch (Exception e) {
+            toast("背屏投屏失败：" + e.getMessage());
+        }
+    }
+
     void showLyrics(String lrc, String status) {
+        // 歌词翻译已取消（2026-12-23 用户亲订）：只显示原文，
+        // 旧缓存里并入的译文（\n 后半段）和 v2 标记一律剥掉
+        if (lrc != null) lrc = lrc.replace("[tr:v2]\n", "")
+            .replaceAll("\\\\n[^\\n]*", "");
         lyricsStatus.setText(status != null ? status : "");
         exitLyricSelection(); // 切歌/切来源/重查都退出选段
         lyricsBox.removeAllViews();
@@ -1942,6 +2231,7 @@ public class PlayerActivity extends Activity {
             empty.setPadding(0, dp(30), 0, dp(30));
             lyricsBox.addView(empty);
             updateOffsetLabel();
+            pushRearLyrics(); // 无歌词就清掉背屏上一首的残留
             return;
         }
         // 先扫 [offset:]（标准：正数=提前，与用户校准同号；多个取最后一个，全文生效）
@@ -2016,6 +2306,7 @@ public class PlayerActivity extends Activity {
                 + "歌词源可能不是这个版本");
         if (svc != null) updateLyricHighlight(
             (int) (svc.getPosition() + lyricTotalOffsetMs()));
+        pushRearLyrics(); // 同步给小米背屏沉浸式歌词 + 自家背屏页
     }
 
     // 单行样式：高亮（金黄大字）与选段底色（金黄半透明）互不覆盖
@@ -2184,6 +2475,37 @@ public class PlayerActivity extends Activity {
         return svc.playing ? "播放中" : "已暂停";
     }
 
+    // MP4 双模式界面：当前是视频文件才显示切换行；看视频=画面占唱片位，
+    // 只听音乐=切回唱片界面。切换只挂/摘 Surface，进度与音频不中断。
+    void updateVideoUi(PlaybackService.Track t) {
+        if (videoBox == null) return;
+        boolean isVideo = t != null && t.isVideoFile();
+        videoModeRow.setVisibility(isVideo ? View.VISIBLE : View.GONE);
+        boolean watch = isVideo && svc.videoWatchMode;
+        videoBox.setVisibility(watch ? View.VISIBLE : View.GONE);
+        disc.setVisibility(watch ? View.GONE : View.VISIBLE);
+        if (isVideo) {
+            styleSegBtn(watchBtn, svc.videoWatchMode);
+            styleSegBtn(listenBtn, !svc.videoWatchMode);
+            if (watch && svc.videoWidth > 0 && svc.videoHeight > 0) {
+                int boxW = getResources().getDisplayMetrics().widthPixels - dp(44);
+                int boxH = (int) ((long) boxW * svc.videoHeight / svc.videoWidth);
+                boxH = Math.max(dp(160), Math.min(dp(430), boxH));
+                LinearLayout.LayoutParams lp =
+                    (LinearLayout.LayoutParams) videoBox.getLayoutParams();
+                if (lp.height != boxH) { lp.height = boxH; videoBox.setLayoutParams(lp); }
+            }
+            // TextureView 已就绪但 Service 还没拿到 Surface 时补挂
+            if (watch && videoView.isAvailable())
+                svc.setVideoSurface(new Surface(videoView.getSurfaceTexture()));
+        }
+        // 看视频播放中保持屏幕常亮；只听/暂停恢复正常息屏（音频后台继续）
+        if (watch && svc.playing)
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    }
+
     void refresh() {
         if (svc == null) return;
         // 新播放错误 toast 一次（行上同时标原因）
@@ -2192,6 +2514,7 @@ public class PlayerActivity extends Activity {
             toast("这首播不了，原因看歌名下面，点开看全文");
         }
         PlaybackService.Track t = svc.current();
+        updateVideoUi(t);
         ensureCover(t);
         ensureLyrics(t);
         updateTitleTexts();
@@ -2220,6 +2543,15 @@ public class PlayerActivity extends Activity {
             : svc.loopMode == 1 ? "↻ 列表循环" : "→ 不循环");
         loopBtn.setTextColor(svc.loopMode == 0 ? MUTED : AMBER);
         loopBtn.setBackground(bg(CARD, 999, svc.loopMode == 0 ? LINE : AMBER_DIM, 1));
+        if (xiaomiFxBtn != null) {
+            boolean fxOn = svc.isXiaomiFx();
+            xiaomiFxBtn.setText(fxOn ? "🎧 专属适配：开" : "🎧 专属适配：关");
+            if (earphoneModelBtn != null)
+                earphoneModelBtn.setText("型号：" + svc.earphoneModelName() + " ▾");
+            xiaomiFxBtn.setTextColor(fxOn ? AMBER : MUTED);
+            xiaomiFxBtn.setBackground(bg(fxOn ? Color.parseColor("#26200f") : CARD,
+                999, fxOn ? AMBER_DIM : LINE, 1));
+        }
         String localQ = localSearchInput == null ? ""
             : localSearchInput.getText().toString().trim().toLowerCase(Locale.ROOT);
         int shownCount = 0;
@@ -2288,6 +2620,8 @@ public class PlayerActivity extends Activity {
             else if (tr.isOnline()) subArtist = "在线"
                 + (subArtist != null ? " · " + subArtist : "")
                 + (tr.album != null && !tr.album.isEmpty() ? " · " + tr.album : "");
+            else if (tr.isVideoFile()) subArtist = "视频"
+                + (subArtist != null ? " · " + subArtist : "");
             else if (tr.isAv3a) subArtist = "三维声" + (subArtist != null ? " · " + subArtist : "");
             else if (tr.isNcm()) subArtist = "NCM" + (subArtist != null ? " · " + subArtist : "");
             if (subArtist != null) {
@@ -2402,6 +2736,7 @@ public class PlayerActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        if (svc != null) svc.setVideoSurface(null);
         handler.removeCallbacks(searchDebounce);
         if (spin != null) spin.cancel();
         coverGen++;

@@ -22,6 +22,7 @@ import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.DocumentsContract;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.database.Cursor;
 import android.view.Gravity;
 import android.view.View;
@@ -66,6 +67,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.Executors;
 
+import java.security.MessageDigest;
 import javax.crypto.Cipher;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -109,8 +111,16 @@ public class MainActivity extends Activity {
     volatile boolean saveAllRunning = false, stemsSaveAllRunning = false, updating = false;
     volatile boolean running = false;
     ScrollView scrollView;
-    Button tab1Btn, tab2Btn, tab3Btn;
-    LinearLayout pageConvert, pageStems, pagePlayer, stemsSongBox, playerListBox;
+    Button tab1Btn, tab2Btn, tab3Btn, tab4Btn;
+    LinearLayout pageConvert, pageRepair, pageStems, pagePlayer, stemsSongBox, playerListBox, repairSongBox;
+    final List<Job> repairQueue = new ArrayList<>();
+    TextView repairSelTv, repairStatusTv, repairOutDirTv;
+    Button repairStartBtn, repairSaveAllBtn;
+    ProgressBar repairProgress;
+    int repairFormat = 0; // 0 FLAC 1 WAV 2 MP3 3 M4A
+    volatile boolean repairRunning = false;
+    volatile Job repairCurrent = null;
+    boolean pickForRepair = false;
     TextView stemsOutDirTv;
     int currentTab = 0;
     boolean pickForStems = false;
@@ -132,6 +142,7 @@ public class MainActivity extends Activity {
         String jobId, name, label; long size;
         String title, artist, album; byte[] cover;
         Uri outUri; File tmp; boolean saved;
+        boolean dead = false; String deadNote = null; // 云端已过期/失败，明说原因不静默消失
         volatile boolean busy = false; // 保存/下载播放进行中，防重复点
         Button saveBtn; TextView stateTv;
     }
@@ -269,7 +280,7 @@ public class MainActivity extends Activity {
         h1.setIncludeFontPadding(false);
         h1.setPadding(0, dp(16), 0, 0);
         root.addView(h1);
-        TextView sub = tv("网易云 ncm（含三维声）/ QQ音乐 / 酷狗 / 酷我加密格式都在手机本地解密，AI 分轨走云端。", 13, MUTED, false);
+        TextView sub = tv("网易云 ncm（含三维声）/ QQ音乐 / 酷狗 / 酷我加密格式都在手机本地解密，老歌修复和 AI 分轨走云端。", 13, MUTED, false);
         sub.setLineSpacing(dp(3), 1f); sub.setPadding(0, dp(7), 0, 0);
         root.addView(sub);
 
@@ -279,9 +290,13 @@ public class MainActivity extends Activity {
         menu.setBackground(bg(CARD, 14, LINE, 1));
         menu.setPadding(dp(4), dp(4), dp(4), dp(4));
         tab1Btn = segTab("NCM 解密", 0);
-        tab2Btn = segTab("AI 分轨", 1);
-        tab3Btn = segTab("播放器", 2);
+        tab4Btn = segTab("老歌修复", 1);
+        tab2Btn = segTab("AI 分轨", 2);
+        tab3Btn = segTab("播放器", 3);
         menu.addView(tab1Btn, new LinearLayout.LayoutParams(0, dp(42), 1f));
+        LinearLayout.LayoutParams segLp0 = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        segLp0.leftMargin = dp(4);
+        menu.addView(tab4Btn, segLp0);
         LinearLayout.LayoutParams segLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
         segLp.leftMargin = dp(4);
         menu.addView(tab2Btn, segLp);
@@ -293,6 +308,10 @@ public class MainActivity extends Activity {
         pageConvert = new LinearLayout(this);
         pageConvert.setOrientation(LinearLayout.VERTICAL);
         root.addView(pageConvert);
+        pageRepair = new LinearLayout(this);
+        pageRepair.setOrientation(LinearLayout.VERTICAL);
+        pageRepair.setVisibility(View.GONE);
+        root.addView(pageRepair);
         pageStems = new LinearLayout(this);
         pageStems.setOrientation(LinearLayout.VERTICAL);
         pageStems.setVisibility(View.GONE);
@@ -330,11 +349,10 @@ public class MainActivity extends Activity {
             pageConvert.addView(chips, marginTop(r == 0 ? 10 : 8));
         }
         refreshChips();
-        // 增强开关行（默认关）
-        convertEnhanceBtn = toggleRow("音质增强", "Yousj Enhance · 开了多给一份增强版，原版保留");
-        convertEnhanceBtn.setOnClickListener(v -> { if (running) toast("正在转换，转换完再改增强"); else { convertEnhance = !convertEnhance; refreshConvertToggles(); } });
-        pageConvert.addView(convertEnhanceBtn, marginTop(14));
-        refreshConvertToggles();
+        // 老歌修复已单独成栏（上方「老歌修复」页签），转换页不再塞开关
+        TextView repairHint = tv("老歌音质修复在上方「老歌修复」栏：MP3 / NCM 直接放进去就能修，不用先解密转换。", 13, AMBER, false);
+        repairHint.setLineSpacing(dp(3), 1f);
+        pageConvert.addView(repairHint, marginTop(14));
 
         // 操作按钮
         scanBtn = bigButton("扫描网易云目录找 NCM", CARD2, AMBER);
@@ -396,6 +414,7 @@ public class MainActivity extends Activity {
         listBox.setOrientation(LinearLayout.VERTICAL);
         pageConvert.addView(listBox, marginTop(10));
 
+        buildRepairSection(pageRepair);
         buildStemsSection(pageStems);
         buildPlayerSection(pagePlayer);
         showPage(0);
@@ -579,7 +598,14 @@ public class MainActivity extends Activity {
     void pickFiles() { pickFiles(false); }
     void pickFiles(boolean forStems) {
         pickForStems = forStems;
+        pickForRepair = false;
         // 优先拉起系统文件管理器（小米澎湃/华为等）选文件，拉不起回退原生 SAF
+        FilePicker.pickFiles(this, REQ_PICK, new String[]{"*/*"});
+    }
+
+    void pickFilesForRepair() {
+        pickForRepair = true;
+        pickForStems = false;
         FilePicker.pickFiles(this, REQ_PICK, new String[]{"*/*"});
     }
 
@@ -645,15 +671,21 @@ public class MainActivity extends Activity {
         } else if (data.getData() != null) {
             if (addJob(data.getData())) added++;
         }
-        if (added > 0 && pickForStems && jobs.size() > before) {
+        if (added > 0 && pickForRepair && jobs.size() > before) {
+            for (int i = before; i < jobs.size(); i++)
+                if (!repairQueue.contains(jobs.get(i))) repairQueue.add(jobs.get(i));
+            refreshRepairSelText(); refreshRepairSongList(); showPage(1);
+            toast("已加入老歌修复队列 " + added + " 首，队列共 " + repairQueue.size() + " 首，点「开始修复」");
+        } else if (added > 0 && pickForStems && jobs.size() > before) {
             for (int i = before; i < jobs.size(); i++)
                 if (!stemsQueue.contains(jobs.get(i))) stemsQueue.add(jobs.get(i));
-            refreshStemsSelText(); showPage(1);
+            refreshStemsSelText(); showPage(2);
             toast("已加入分轨队列 " + added + " 首，队列共 " + stemsQueue.size() + " 首");
         } else if (added > 0) statusTv.setText("已加入 " + added + " 个文件到转换队列（共 " + jobs.size() + " 个），误加的点行上 ✕ 移除，选好格式点「开始转换」逐个解密。");
         else toast("没有可加入的文件");
         pickForStems = false;
-        refreshStemsSongList(); refreshPlayerList();
+        pickForRepair = false;
+        refreshStemsSongList(); refreshPlayerList(); refreshRepairSongList();
     }
 
     boolean addJob(Uri uri) {
@@ -712,7 +744,7 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {}
             runOnUiThread(() -> refreshRow(j));
         });
-        refreshStemsSongList();
+        refreshStemsSongList(); refreshRepairSongList();
         return true;
     }
 
@@ -737,13 +769,14 @@ public class MainActivity extends Activity {
         j.cancelled = true;
         jobs.remove(j);
         stemsQueue.remove(j);
+        repairQueue.remove(j);
         if (j.row != null && listBox != null) listBox.removeView(j.row);
         if (!wasProcessing) {
             if (j.tmpResult != null) j.tmpResult.delete();
             for (File f : j.resultFiles) f.delete();
         }
         countTv.setText("共 " + jobs.size() + " 个");
-        refreshStemsSongList(); refreshPlayerList(); refreshStemsSelText();
+        refreshStemsSongList(); refreshPlayerList(); refreshStemsSelText(); refreshRepairSongList(); refreshRepairSelText();
         toast(wasProcessing
             ? "已取消并移除「" + j.name + "」，不会继续转换/分轨"
             : "已移除「" + j.name + "」，不会转换/分轨");
@@ -853,6 +886,8 @@ public class MainActivity extends Activity {
     }
 
     void refreshRow(Job j) {
+        if (repairRunning && j == repairCurrent && repairStatusTv != null)
+            repairStatusTv.setText("「" + (j.title != null ? j.title : j.name) + "」" + j.msg);
         j.titleTv.setText(j.title);
         j.subTv.setText(subText(j));
         j.stateTv.setText(j.state == 3 && j.msg != null
@@ -1448,9 +1483,10 @@ public class MainActivity extends Activity {
     void showPage(int idx) {
         currentTab = idx;
         if (pageConvert != null) pageConvert.setVisibility(idx == 0 ? View.VISIBLE : View.GONE);
-        if (pageStems != null) pageStems.setVisibility(idx == 1 ? View.VISIBLE : View.GONE);
-        if (pagePlayer != null) pagePlayer.setVisibility(idx == 2 ? View.VISIBLE : View.GONE);
-        Button[] tabs = {tab1Btn, tab2Btn, tab3Btn};
+        if (pageRepair != null) pageRepair.setVisibility(idx == 1 ? View.VISIBLE : View.GONE);
+        if (pageStems != null) pageStems.setVisibility(idx == 2 ? View.VISIBLE : View.GONE);
+        if (pagePlayer != null) pagePlayer.setVisibility(idx == 3 ? View.VISIBLE : View.GONE);
+        Button[] tabs = {tab1Btn, tab4Btn, tab2Btn, tab3Btn};
         for (int i = 0; i < tabs.length; i++) {
             if (tabs[i] == null) continue;
             boolean sel = i == idx;
@@ -1458,12 +1494,13 @@ public class MainActivity extends Activity {
             tabs[i].setTextColor(sel ? BG : MUTED);
             tabs[i].setTypeface(sel ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         }
-        if (idx == 1) { refreshStemsSongList(); if (stemsOutDirTv != null) stemsOutDirTv.setText("保存到：" + outDirDisplay()); }
-        if (idx == 2) refreshPlayerList();
+        if (idx == 1) { refreshRepairSongList(); refreshRepairSelText(); if (repairOutDirTv != null) repairOutDirTv.setText("保存到：" + outDirDisplay()); }
+        if (idx == 2) { refreshStemsSongList(); if (stemsOutDirTv != null) stemsOutDirTv.setText("保存到：" + outDirDisplay()); }
+        if (idx == 3) refreshPlayerList();
         if (scrollView != null) scrollView.post(() -> scrollView.scrollTo(0, 0));
     }
 
-    void setTabStyle(boolean first) { showPage(first ? 0 : 1); }
+    void setTabStyle(boolean first) { showPage(first ? 0 : 2); }
 
     Button toggleRow(String title, String desc) {
         Button b = new Button(this);
@@ -1546,6 +1583,247 @@ public class MainActivity extends Activity {
         return grid;
     }
 
+    // ---------- 老歌修复（单独一栏：MP3/NCM 直接放进来修，不用先解密转换） ----------
+    void buildRepairSection(LinearLayout root) {
+        TextView h = tv("老歌修复", 22, INK, true);
+        h.setIncludeFontPadding(false);
+        root.addView(h, marginTop(16));
+        TextView d = tv("把 MP3 / FLAC / WAV / M4A，或者网易云 .ncm（QQ / 酷狗 / 酷我加密格式也行）直接放进来，Apollo AI 在云端把老歌模糊、发闷的音质修清晰，不用先解密、不用先转换。可多选排队逐首修，4 分钟歌约 50 分钟/首，结果给原版 + 修复版两份，手动保存。没点「开始修复」绝不自动处理。", 13, MUTED, false);
+        d.setLineSpacing(dp(3), 1f); d.setPadding(0, dp(7), 0, 0);
+        root.addView(d);
+
+        Button pick = bigButton("＋  选择要修复的歌（MP3 / NCM，可多选）", CARD2, INK);
+        pick.setOnClickListener(v -> pickFilesForRepair());
+        root.addView(pick, marginTop(14));
+        Button scan = bigButton("扫描网易云目录找 NCM", CARD, MUTED);
+        scan.setOnClickListener(v -> scanNetease(true));
+        root.addView(scan, marginTop(8));
+
+        root.addView(sectionLabel("选歌（点选加入修复队列）"), marginTop(16));
+        repairSongBox = new LinearLayout(this);
+        repairSongBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(repairSongBox, marginTop(8));
+        repairSelTv = tv("还没选歌，点上面选 MP3 / NCM，或点列表里的歌加入队列", 13.5f, AMBER, false);
+        repairSelTv.setPadding(0, dp(10), 0, 0);
+        repairSelTv.setLineSpacing(dp(3), 1f);
+        root.addView(repairSelTv);
+
+        root.addView(sectionLabel("修复版输出格式（只管老歌修复）"), marginTop(16));
+        final int[] fmtHolder = {repairFormat};
+        root.addView(chipRow(new String[]{"FLAC", "WAV", "MP3", "M4A"},
+            new String[]{"无损", "无损", "320k", "AAC"}, fmtHolder, v -> repairFormat = v), marginTop(10));
+        TextView fmtNote = tv("默认 FLAC：修复补回的细节不被二次压缩吃掉。选 MP3 就是 320k。", 12.5f, MUTED, false);
+        fmtNote.setPadding(0, dp(8), 0, 0);
+        root.addView(fmtNote);
+
+        repairOutDirTv = tv("保存到：" + outDirDisplay(), 12.5f, MUTED, false);
+        root.addView(repairOutDirTv, marginTop(14));
+        repairStartBtn = bigButton("开始修复（队列逐首）", AMBER, BG);
+        repairStartBtn.setOnClickListener(v -> startRepair());
+        root.addView(repairStartBtn, marginTop(16));
+
+        repairProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        repairProgress.setProgressTintList(ColorStateList.valueOf(AMBER));
+        repairProgress.setProgressBackgroundTintList(ColorStateList.valueOf(LINE));
+        repairProgress.setVisibility(View.GONE);
+        root.addView(repairProgress, marginTop(14));
+
+        repairStatusTv = tv("", 13, MUTED, false);
+        repairStatusTv.setLineSpacing(dp(3), 1f);
+        repairStatusTv.setOnClickListener(v -> {
+            CharSequence cur = repairStatusTv.getText();
+            if (cur != null && cur.length() > 24) showErrorDialog("修复状态全文", cur.toString());
+        });
+        root.addView(repairStatusTv, marginTop(10));
+
+        repairSaveAllBtn = bigButton("全部保存到输出目录（原版 + 修复版）", CARD2, AMBER);
+        repairSaveAllBtn.setVisibility(View.GONE);
+        repairSaveAllBtn.setOnClickListener(v -> saveAllRepair());
+        root.addView(repairSaveAllBtn, marginTop(12));
+        refreshRepairSongList();
+    }
+
+    void refreshRepairSelText() {
+        if (repairSelTv == null) return;
+        if (repairQueue.isEmpty()) {
+            repairSelTv.setText("还没选歌，点上面选 MP3 / NCM，或点列表里的歌加入队列");
+        } else {
+            StringBuilder sb = new StringBuilder("修复队列 " + repairQueue.size() + " 首：");
+            for (int i = 0; i < repairQueue.size(); i++) {
+                if (i > 0) sb.append("、");
+                Job q = repairQueue.get(i);
+                sb.append(q.title != null ? q.title : q.name);
+            }
+            repairSelTv.setText(sb.toString());
+        }
+    }
+
+    void refreshRepairSongList() {
+        if (repairSongBox == null) return;
+        repairSongBox.removeAllViews();
+        if (jobs.isEmpty()) {
+            repairSongBox.addView(tv("还没有歌。点上面选 MP3 / NCM，或扫描网易云目录。", 13, MUTED, false));
+            return;
+        }
+        for (Job j : jobs) {
+            final Job job = j;
+            int qi = repairQueue.indexOf(j);
+            boolean sel = qi >= 0;
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setBackground(bg(sel ? CARD2 : CARD, 13, sel ? AMBER : LINE, 1));
+            row.setPadding(dp(14), dp(11), dp(10), dp(11));
+            LinearLayout texts = new LinearLayout(this);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            TextView t = tv(j.title != null ? j.title : j.name, 14, INK, sel);
+            t.setMaxLines(1); t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            String note = j == repairCurrent && repairRunning ? " · 修复中"
+                : j.state == 2 && sel ? " · 已修复待保存"
+                : j.badReason != null ? " · 已损坏" : "";
+            TextView sub2 = tv(j.name + (j.size > 0 ? " · " + humanSize(j.size) : "") + note,
+                12, note.isEmpty() ? MUTED : AMBER, false);
+            sub2.setMaxLines(1); sub2.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            texts.addView(t); texts.addView(sub2);
+            row.addView(texts, new LinearLayout.LayoutParams(0, -2, 1f));
+            TextView mark = tv(j == repairCurrent && repairRunning ? "修复中"
+                : sel ? "队列第" + (qi + 1) + "首" : "点选加入", 12.5f, sel ? AMBER : MUTED, sel);
+            row.addView(mark);
+            Button rm = new Button(this);
+            rm.setText("✕"); rm.setTextSize(14); rm.setAllCaps(false);
+            rm.setTextColor(RED); rm.setTypeface(Typeface.DEFAULT_BOLD);
+            rm.setBackground(bg(CARD2, 10, LINE, 1));
+            rm.setMinWidth(0); rm.setMinimumWidth(0); rm.setPadding(0, 0, 0, 0);
+            rm.setContentDescription("移除这个文件");
+            rm.setOnClickListener(v -> removeJob(job));
+            LinearLayout.LayoutParams rmLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+            rmLp.leftMargin = dp(8);
+            row.addView(rm, rmLp);
+            row.setOnClickListener(v -> toggleRepair(job));
+            repairSongBox.addView(row, marginTop(repairSongBox.getChildCount() > 0 ? 8 : 0));
+        }
+    }
+
+    void toggleRepair(Job j) {
+        if (repairRunning && j == repairCurrent) { toast("这首正在修复，点✕可取消移除"); return; }
+        if (repairRunning && !repairQueue.contains(j)) { toast("正在修复，先等这批修完再加歌"); return; }
+        if (j.badReason != null) { showBadDialog(j, "不能修复，建议删除后重新下载"); return; }
+        if (j.isVideo) { toast("视频先去 NCM 解密栏提取音频，再拿音频来修复"); return; }
+        if (repairQueue.contains(j)) repairQueue.remove(j); else repairQueue.add(j);
+        refreshRepairSelText(); refreshRepairSongList();
+    }
+
+    void startRepair() {
+        if (repairRunning) { toast("正在修复，稍等一下"); return; }
+        if (running) { toast("正在转换，等转换完再修复"); return; }
+        if (stemsRunning) { toast("正在分轨，等分轨完再修复"); return; }
+        List<Job> todo = new ArrayList<>();
+        int badCount = 0;
+        for (Job j : repairQueue) {
+            if (j.badReason != null || j.isVideo) { badCount++; continue; }
+            todo.add(j);
+        }
+        if (todo.isEmpty()) {
+            toast(repairQueue.isEmpty() ? "先选要修复的歌（MP3 / NCM 都行）"
+                : "队列里剩下的 " + badCount + " 个文件已损坏或为视频，已跳过");
+            return;
+        }
+        final int[] modeMap = {4, 1, 3, 2}; // FLAC/WAV/MP3/M4A -> CONVERT_FMTS 下标
+        final int mode = modeMap[Math.max(0, Math.min(repairFormat, 3))];
+        repairRunning = true;
+        repairStartBtn.setEnabled(false);
+        repairStartBtn.setText("修复中…");
+        repairProgress.setVisibility(View.VISIBLE);
+        repairProgress.setMax(todo.size()); repairProgress.setProgress(0);
+        repairStatusTv.setText("开始修复 " + todo.size() + " 首，云端 Apollo 逐首处理，4 分钟歌约 50 分钟/首");
+        exec.execute(() -> {
+            int done = 0, ok = 0;
+            for (Job j : todo) {
+                if (j.cancelled) continue;
+                repairCurrent = j;
+                j.state = 1; j.msg = "修复中：上传并云端修复";
+                runOnUiThread(() -> { refreshRow(j); refreshRepairSongList(); });
+                try {
+                    convertCloudOne(j, mode, true);
+                    if (j.cancelled) {
+                        if (j.tmpResult != null) j.tmpResult.delete();
+                        for (File f : j.resultFiles) f.delete();
+                        j.state = 0;
+                    } else {
+                        j.state = 2;
+                        j.msg = "修复完成 · 原版 + 修复版（" + CONVERT_FMTS[mode]
+                            + "）已验证可播 · 待保存";
+                        ok++;
+                    }
+                } catch (OutOfMemoryError e) {
+                    System.gc();
+                    if (j.cancelled) j.state = 0;
+                    else { j.state = 3; j.msg = "修复失败：文件太大内存不足，已跳过这首"; }
+                } catch (Exception e) {
+                    if (j.cancelled) j.state = 0;
+                    else {
+                        j.state = 3;
+                        String em = e.getMessage();
+                        j.msg = "修复失败：" + (em == null ? "云端修复失败" : em);
+                    }
+                }
+                if (repairCurrent == j) repairCurrent = null;
+                done++;
+                final int d = done;
+                runOnUiThread(() -> { refreshRow(j); refreshRepairSongList(); repairProgress.setProgress(d); });
+            }
+            final int okF = ok, total = todo.size();
+            runOnUiThread(() -> {
+                repairRunning = false; repairCurrent = null;
+                repairStartBtn.setEnabled(true);
+                repairStartBtn.setText("开始修复（队列逐首）");
+                repairProgress.setVisibility(View.GONE);
+                repairStatusTv.setText("修复完成 " + okF + "/" + total
+                    + "。不会自动保存，点下面「全部保存」把原版 + 修复版一起存到输出目录。");
+                btnReady(repairSaveAllBtn, "全部保存到输出目录（原版 + 修复版）");
+                repairSaveAllBtn.setVisibility(okF > 0 ? View.VISIBLE : View.GONE);
+                refreshRepairSongList();
+            });
+        });
+    }
+
+    void saveAllRepair() {
+        List<Job> todo = new ArrayList<>();
+        for (Job j : repairQueue) if (j.state == 2 && !j.saving) todo.add(j);
+        if (todo.isEmpty()) { toast("没有待保存的修复结果"); return; }
+        btnBusy(repairSaveAllBtn, "保存中 0/" + todo.size());
+        repairStatusTv.setText("正在保存 " + todo.size() + " 首（原版 + 修复版）到 " + outDirDisplay() + "…");
+        ioExec.execute(() -> {
+            int ok = 0; String firstErr = null;
+            for (int i = 0; i < todo.size(); i++) {
+                Job j = todo.get(i);
+                final int idx = i;
+                j.saving = true;
+                runOnUiThread(() -> repairSaveAllBtn.setText("保存中 " + idx + "/" + todo.size()));
+                try {
+                    saveJobResults(j, (doneB, totalB) -> runOnUiThread(() ->
+                        repairStatusTv.setText(progressText("保存中", doneB, totalB))));
+                    j.saved = true; j.msg = "已保存 · 原版 + 修复版"; ok++;
+                } catch (Exception e) {
+                    if (firstErr == null) firstErr = errMsg(e);
+                    j.msg = "保存失败：" + errMsg(e);
+                }
+                j.saving = false;
+                runOnUiThread(() -> refreshRow(j));
+            }
+            final int okF = ok; final String errF = firstErr;
+            runOnUiThread(() -> {
+                btnReady(repairSaveAllBtn, "全部保存到输出目录（原版 + 修复版）");
+                repairSaveAllBtn.setEnabled(true);
+                repairStatusTv.setText("已保存 " + okF + "/" + todo.size() + " 到 " + outDirDisplay()
+                    + (errF == null ? "" : "，失败原因：" + errF));
+                toast(okF == todo.size() ? "全部保存好了（" + okF + " 首，原版 + 修复版）"
+                    : "保存了 " + okF + "/" + todo.size() + "，失败原因看状态行");
+                refreshRepairSongList();
+            });
+        });
+    }
+
     void buildStemsSection(LinearLayout root) {
         stemsBox = new LinearLayout(this);
         stemsBox.setOrientation(LinearLayout.VERTICAL);
@@ -1621,6 +1899,164 @@ public class MainActivity extends Activity {
         stemsBox.addView(stemsResultsBox, marginTop(12));
 
         root.addView(stemsBox);
+        restoreStemResults(); // 关 App 重开分轨结果还在（旧版只存内存，重启就消失）
+    }
+
+    // 分轨结果持久化：完成即落盘记录（jobId+文件名），重开恢复列表并核对云端状态；
+    // 已过期/失败的行明说原因，不静默消失。未登录也保（旧版未登录重启必丢）。
+    void persistStemResults() {
+        try {
+            JSONArray arr = new JSONArray();
+            for (StemFile sf : stemFiles) {
+                JSONObject o = new JSONObject();
+                o.put("jobId", sf.jobId); o.put("name", sf.name);
+                o.put("label", sf.label); o.put("size", sf.size);
+                o.put("title", sf.title == null ? "" : sf.title);
+                o.put("artist", sf.artist == null ? "" : sf.artist);
+                o.put("album", sf.album == null ? "" : sf.album);
+                o.put("saved", sf.saved);
+                arr.put(o);
+            }
+            getSharedPreferences("stems_results", MODE_PRIVATE).edit()
+                .putString("files", arr.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+
+    void persistPendingStem(String jid, String song) {
+        try {
+            SharedPreferences sp = getSharedPreferences("stems_results", MODE_PRIVATE);
+            JSONArray arr = new JSONArray(sp.getString("pending", "[]"));
+            JSONObject o = new JSONObject();
+            o.put("jobId", jid); o.put("song", song);
+            o.put("created", System.currentTimeMillis());
+            arr.put(o);
+            sp.edit().putString("pending", arr.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+
+    void clearPendingStem(String jid) {
+        try {
+            SharedPreferences sp = getSharedPreferences("stems_results", MODE_PRIVATE);
+            JSONArray arr = new JSONArray(sp.getString("pending", "[]"));
+            JSONArray keep = new JSONArray();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o != null && !jid.equals(o.optString("jobId"))) keep.put(o);
+            }
+            sp.edit().putString("pending", keep.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+
+    void restoreStemResults() {
+        try {
+            SharedPreferences sp = getSharedPreferences("stems_results", MODE_PRIVATE);
+            JSONArray arr = new JSONArray(sp.getString("files", "[]"));
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                StemFile sf = new StemFile();
+                sf.jobId = o.optString("jobId"); sf.name = o.optString("name");
+                sf.label = o.optString("label", sf.name); sf.size = o.optLong("size");
+                sf.title = o.optString("title"); sf.artist = o.optString("artist");
+                sf.album = o.optString("album"); sf.saved = o.optBoolean("saved");
+                stemFiles.add(sf);
+                stemsResultsBox.addView(buildStemRow(sf), marginTop(10));
+                if (sf.saved && sf.saveBtn != null) sf.saveBtn.setVisibility(View.GONE);
+                if (sf.saved && sf.stateTv != null) sf.stateTv.setText("已保存 · 点行播放");
+            }
+            if (!stemFiles.isEmpty()) {
+                btnReady(stemsSaveAllBtn, "全部保存到输出目录");
+                stemsSaveAllBtn.setVisibility(View.VISIBLE);
+                stemsStatusTv.setText("上次分轨结果已恢复 " + stemFiles.size()
+                    + " 条，点「保存」逐条存。云端结果保留 24 小时。");
+                verifyRestoredStems();
+            }
+            JSONArray pend = new JSONArray(sp.getString("pending", "[]"));
+            for (int i = 0; i < pend.length(); i++) {
+                JSONObject o = pend.optJSONObject(i);
+                if (o != null) watchPendingStem(o.optString("jobId"), o.optString("song", "歌曲"));
+            }
+        } catch (Exception ignored) {}
+    }
+
+    // 恢复后逐个任务核对云端：过期/失败明说，保存按钮收起
+    void verifyRestoredStems() {
+        ioExec.execute(() -> {
+            java.util.Set<String> checked = new java.util.HashSet<>();
+            for (StemFile sf : new ArrayList<>(stemFiles)) {
+                if (sf.saved || sf.jobId == null || !checked.add(sf.jobId)) continue;
+                try {
+                    HttpURLConnection conn = (HttpURLConnection)
+                        new URL(API_BASE + "/job/" + sf.jobId).openConnection();
+                    addAuth(conn);
+                    conn.setConnectTimeout(10000); conn.setReadTimeout(15000);
+                    int code = conn.getResponseCode();
+                    String body = readStream(code >= 200 && code < 300
+                        ? conn.getInputStream() : conn.getErrorStream());
+                    JSONObject j = new JSONObject(body);
+                    String st = j.optString("status", "");
+                    String note = null;
+                    if (code == 404 || "expired".equals(st) || "deleted".equals(st)
+                            || j.optBoolean("expired"))
+                        note = "云端已过期删除（结果保留 24 小时），重新分轨即可";
+                    else if ("error".equals(st))
+                        note = "分轨失败：" + j.optString("message", "服务器没给原因");
+                    if (note != null) {
+                        final String n = note;
+                        runOnUiThread(() -> {
+                            for (StemFile x : stemFiles)
+                                if (sf.jobId.equals(x.jobId) && !x.saved) {
+                                    x.dead = true; x.deadNote = n;
+                                    if (x.stateTv != null) x.stateTv.setText(n);
+                                    if (x.saveBtn != null) x.saveBtn.setVisibility(View.GONE);
+                                }
+                        });
+                    }
+                } catch (Exception ignored) {}
+            }
+        });
+    }
+
+    // App 被杀时还在云端跑的分轨：重开后接着等，完成自动进列表
+    void watchPendingStem(final String jid, final String song) {
+        if (jid == null || jid.isEmpty()) return;
+        ioExec.execute(() -> {
+            try {
+                JSONObject done = pollJobJson(jid, null);
+                JSONArray files = done.optJSONArray("files");
+                clearPendingStem(jid);
+                if (files == null || files.length() == 0) return;
+                List<StemFile> list = new ArrayList<>();
+                for (int i = 0; i < files.length(); i++) {
+                    JSONObject f = files.getJSONObject(i);
+                    StemFile sf = new StemFile();
+                    sf.jobId = jid; sf.name = f.optString("name");
+                    sf.label = f.optString("label", sf.name);
+                    sf.size = f.optLong("size"); sf.title = stripExt(sf.name);
+                    list.add(sf);
+                }
+                runOnUiThread(() -> {
+                    for (StemFile sf : list) {
+                        boolean dup = false;
+                        for (StemFile x : stemFiles)
+                            if (jid.equals(x.jobId) && sf.name.equals(x.name)) dup = true;
+                        if (!dup) {
+                            stemFiles.add(sf);
+                            stemsResultsBox.addView(buildStemRow(sf), marginTop(10));
+                        }
+                    }
+                    btnReady(stemsSaveAllBtn, "全部保存到输出目录");
+                    stemsSaveAllBtn.setVisibility(View.VISIBLE);
+                    stemsStatusTv.setText("「" + song + "」分轨完成，结果已恢复到列表，点「保存」逐条存。");
+                    persistStemResults();
+                    toast("分轨完成：" + song);
+                });
+            } catch (Exception e) {
+                clearPendingStem(jid);
+                runOnUiThread(() -> stemsStatusTv.setText(
+                    "上次分轨「" + song + "」没完成：" + errMsg(e)));
+            }
+        });
     }
 
     void refreshStemsSelText() {
@@ -1750,10 +2186,10 @@ public class MainActivity extends Activity {
     }
     void selectForStems(Job j) {
         // 只加入队列、绝不自动开始分轨；开始只能点「开始 AI 分轨」
-        if (stemsRunning) { toast("正在分轨，先等这批分完再加歌"); showPage(1); return; }
+        if (stemsRunning) { toast("正在分轨，先等这批分完再加歌"); showPage(2); return; }
         if (!stemsQueue.contains(j)) stemsQueue.add(j);
         refreshStemsSelText();
-        showPage(1);
+        showPage(2);
     }
 
     String stemsFmtName() { return STEM_FMTS[Math.max(0, Math.min(stemsFormat, STEM_FMTS.length - 1))]; }
@@ -1808,12 +2244,12 @@ public class MainActivity extends Activity {
         List<Job> queue = new ArrayList<>();
         int skipped = 0;
         for (Job q : stemsQueue) {
-            if (q.badReason != null || q.size > 80L * 1024 * 1024) skipped++;
+            if (q.badReason != null) skipped++; // 不再设大小上限，大文件照常分轨
             else queue.add(q);
         }
         if (queue.isEmpty()) {
             toast(stemsQueue.isEmpty() ? "先点选歌加入分轨队列（可多选）"
-                : "队列里的歌都不能分轨（已损坏或超过 80MB 上限）");
+                : "队列里的歌都不能分轨（已损坏）");
             return;
         }
         stemsRunning = true;
@@ -1821,9 +2257,7 @@ public class MainActivity extends Activity {
         stemsStartBtn.setText("分轨中…（可以切后台，别杀 App）");
         stemsProgress.setVisibility(View.VISIBLE);
         stemsProgress.setProgress(0);
-        stemsSaveAllBtn.setVisibility(View.GONE);
-        stemsResultsBox.removeAllViews();
-        stemFiles.clear();
+        // 不清旧结果：新一批分轨追加到列表，旧结果没保存前不许消失（旧bug）
         stemsLastJob = null;
         if (stemsElapsedTv != null) stemsElapsedTv.setText("");
         final String fmt = stemsFmtName();
@@ -1875,6 +2309,7 @@ public class MainActivity extends Activity {
                         runOnUiThread(() -> stemsStatusTv.setText("队列第 " + qn + "/" + qTotal + " 首「" + songName + "」：上传中，AI 分轨…"));
                         jid = uploadJob("/stems", job.uri, job.name, fields);
                     }
+                    persistPendingStem(jid, songName); // App 被杀重开也能找回这个任务
                     runOnUiThread(this::startStemsTicker);
                     JSONObject done = pollJobJson(jid, j -> {
                         if (job.cancelled) throw new RuntimeException("已取消");
@@ -1902,11 +2337,13 @@ public class MainActivity extends Activity {
                         list.add(sf);
                     }
                     okCount++;
+                    clearPendingStem(jid);
                     runOnUiThread(() -> {
                         stemFiles.addAll(list);
                         for (StemFile sf : list) stemsResultsBox.addView(buildStemRow(sf), marginTop(10));
                         btnReady(stemsSaveAllBtn, "全部保存到输出目录");
                         stemsSaveAllBtn.setVisibility(View.VISIBLE);
+                        persistStemResults();
                     });
                 } catch (OutOfMemoryError e) {
                     System.gc();
@@ -1930,7 +2367,7 @@ public class MainActivity extends Activity {
                 stemsProgress.setVisibility(View.GONE);
                 String msg = "分轨队列完成 " + okF + "/" + queue.size() + " 首，共 " + stemFiles.size()
                     + " 条（含原曲）。点「保存」逐条存，或全部保存。结果云端保留 24 小时。";
-                if (skipF > 0) msg += "跳过 " + skipF + " 首（已损坏或超 80MB）。";
+                if (skipF > 0) msg += "跳过 " + skipF + " 首（已损坏）。";
                 if (failNote.length() > 0) msg += "失败：" + failNote;
                 stemsStatusTv.setText(msg);
                 refreshStemsSongList(); refreshStemsSelText();
@@ -2014,6 +2451,7 @@ public class MainActivity extends Activity {
                     sf.saveBtn.setVisibility(View.GONE);
                     sf.stateTv.setText("已保存 · 点行播放");
                     sf.stateTv.setTextColor(MUTED);
+                    persistStemResults();
                     toast("已保存 " + sf.name + " 到 " + outDirDisplay());
                 });
             } catch (Exception e) {
@@ -2031,7 +2469,7 @@ public class MainActivity extends Activity {
     void saveAllStems() {
         if (stemsSaveAllRunning) { toast("正在全部保存，稍等一下"); return; }
         List<StemFile> todo = new ArrayList<>();
-        for (StemFile sf : stemFiles) if (!sf.saved && !sf.busy) todo.add(sf);
+        for (StemFile sf : stemFiles) if (!sf.saved && !sf.busy && !sf.dead) todo.add(sf);
         if (todo.isEmpty()) { toast("没有待保存的"); return; }
         stemsSaveAllRunning = true;
         btnBusy(stemsSaveAllBtn, "保存中 0/" + todo.size());
@@ -2205,7 +2643,8 @@ public class MainActivity extends Activity {
         finally { if (c != null) c.disconnect(); }
     }
 
-    void convertCloudOne(Job j, int mode) throws Exception {
+    void convertCloudOne(Job j, int mode) throws Exception { convertCloudOne(j, mode, convertEnhance); }
+    void convertCloudOne(Job j, int mode, boolean enhance) throws Exception {
         // 选什么格式就给什么格式：原格式只有三维声会走到这里
         // （普通播放器播不了 av3a 原文件，明说转普通 M4A）
         String fmt;
@@ -2223,7 +2662,7 @@ public class MainActivity extends Activity {
         ensureJobMeta(j);
         Map<String, String> fields = new LinkedHashMap<>();
         fields.put("format", fmt);
-        fields.put("enhance", convertEnhance ? "1" : "0");
+        fields.put("enhance", enhance ? "1" : "0");
         String jid;
         // 只有 QQ/酷狗/酷我服务器解不了、要先本地解密；
         // NCM（含三维声 av3a）原文件直传大阪，服务器解密+解码+转码
@@ -2816,15 +3255,24 @@ public class MainActivity extends Activity {
                     updating = false;
                     btnReady(updateBtn, "检查更新");
                     if (latest > mine && !url.isEmpty()) {
+                        // v1.7.6：本地已有同版本完整安装包就直接装，绝不重新下载
+                        boolean cached = cachedUpdateValid(latest);
                         new android.app.AlertDialog.Builder(this)
-                            .setTitle("有新版 v" + verName)
-                            .setMessage(notes.isEmpty()
-                                ? "点更新下载新版，覆盖安装不用卸载。" : notes)
-                            .setPositiveButton("立即更新",
-                                (d, w) -> downloadUpdate(url, backup))
-                            .setNegativeButton("以后再说", null)
+                            .setTitle("有新版 v" + verName + (cached ? "（已下载好）" : ""))
+                            .setMessage(cached
+                                ? "安装包已经下载好了，直接安装，不用重新下载。"
+                                : (notes.isEmpty()
+                                    ? "点更新下载新版，覆盖安装不用卸载。" : notes))
+                            .setPositiveButton(cached ? "直接安装" : "立即更新",
+                                (d, w) -> downloadUpdate(url, backup, latest))
+                            .setNegativeButton("以后再说", (d, w) ->
+                                getSharedPreferences("ncm", MODE_PRIVATE).edit()
+                                    .putInt("upd_dismissed_code", latest)
+                                    .putLong("upd_dismissed_at", System.currentTimeMillis())
+                                    .apply())
                             .show();
                     } else {
+                        clearCachedUpdateIfInstalled(mine);
                         toast("已是最新版 " + AppVersion.label(this));
                     }
                 });
@@ -2846,8 +3294,15 @@ public class MainActivity extends Activity {
     }
 
     // 下载更新：自有源优先、备用源自动切换，大进度条+百分比+大小，可取消
-    void downloadUpdate(String url, String backup) {
+    void downloadUpdate(String url, String backup, int latestCode) {
         if (updating) { toast("正在下载更新，稍等一下"); return; }
+        // v1.7.6：已下载的同版本包校验通过就直接拉起安装器，不重新下载
+        File cachedApk = new File(getCacheDir(), "YousjNCM-update.apk");
+        if (cachedUpdateValid(latestCode)) {
+            toast("安装包已下载好，直接安装");
+            installUpdateApk(cachedApk);
+            return;
+        }
         updating = true;
         updateCancelled = false;
         btnBusy(updateBtn, "下载中…");
@@ -2937,26 +3392,83 @@ public class MainActivity extends Activity {
                     new android.app.AlertDialog.Builder(this)
                         .setTitle("下载更新失败")
                         .setMessage(failMsg + "。检查网络后重试。")
-                        .setPositiveButton("重试", (d, w) -> downloadUpdate(url, backup))
+                        .setPositiveButton("重试", (d, w) -> downloadUpdate(url, backup, latestCode))
                         .setNeutralButton("复制报错", (d, w) -> copyText("下载更新失败：" + failMsg))
                         .setNegativeButton("取消", null)
                         .show();
                     return;
                 }
+                recordCachedUpdate(apk, latestCode);
                 toast("新版下载好了，正在打开安装…");
-                try {
-                    Uri uri = Uri.parse("content://cc.yousj.ncmconverter.apkprovider/"
-                        + apk.getName());
-                    Intent it = new Intent(Intent.ACTION_VIEW);
-                    it.setDataAndType(uri, "application/vnd.android.package-archive");
-                    it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
-                        | Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(it);
-                } catch (Exception e) {
-                    showErrorDialog("打开安装失败", "新版下载好了，但打开安装失败：" + errMsg(e));
-                }
+                installUpdateApk(apk);
             });
         });
+    }
+
+    // ---- v1.7.6 更新包缓存：下载一次，装不上第二次直接装本地包 ----
+    void installUpdateApk(File apk) {
+        try {
+            Uri uri = Uri.parse("content://cc.yousj.ncmconverter.apkprovider/"
+                + apk.getName());
+            Intent it = new Intent(Intent.ACTION_VIEW);
+            it.setDataAndType(uri, "application/vnd.android.package-archive");
+            it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(it);
+        } catch (Exception e) {
+            showErrorDialog("打开安装失败", "安装包在本地，但打开安装失败：" + errMsg(e));
+        }
+    }
+    static String sha256Of(File f) {
+        try (InputStream is = new FileInputStream(f)) {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[65536]; int n;
+            while ((n = is.read(buf)) > 0) md.update(buf, 0, n);
+            StringBuilder sb = new StringBuilder();
+            for (byte b : md.digest()) sb.append(String.format(Locale.US, "%02x", b));
+            return sb.toString();
+        } catch (Exception e) { return ""; }
+    }
+    void recordCachedUpdate(File apk, int code) {
+        getSharedPreferences("ncm", MODE_PRIVATE).edit()
+            .putInt("upd_dl_code", code)
+            .putLong("upd_dl_size", apk.length())
+            .putString("upd_dl_sha256", sha256Of(apk))
+            .apply();
+    }
+    /** 本地包完整性：记录版本/大小/hash 对得上，且包内 versionCode 正是目标版本、包名是自家，才算可用；坏了删掉走重下。 */
+    boolean cachedUpdateValid(int latestCode) {
+        File apk = new File(getCacheDir(), "YousjNCM-update.apk");
+        if (!apk.isFile() || apk.length() <= 0) return false;
+        SharedPreferences sp = getSharedPreferences("ncm", MODE_PRIVATE);
+        // 旧版（1.7.5前）下载没记版本：靠包内 versionCode 认，认对了补记，下次直接装
+        try {
+            PackageInfo pi = getPackageManager().getPackageArchiveInfo(apk.getAbsolutePath(), 0);
+            if (pi == null || !"cc.yousj.ncmconverter".equals(pi.packageName)) return false;
+            long vc = Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
+            if (vc != latestCode) return false;
+        } catch (Exception e) { return false; }
+        int recCode = sp.getInt("upd_dl_code", 0);
+        if (recCode == latestCode) {
+            long recSize = sp.getLong("upd_dl_size", -1);
+            String recSha = sp.getString("upd_dl_sha256", "");
+            if (recSize > 0 && apk.length() != recSize) { apk.delete(); return false; }
+            if (recSha != null && !recSha.isEmpty() && !recSha.equals(sha256Of(apk))) {
+                apk.delete(); return false;
+            }
+        } else {
+            recordCachedUpdate(apk, latestCode);
+        }
+        return true;
+    }
+    void clearCachedUpdateIfInstalled(int mine) {
+        SharedPreferences sp = getSharedPreferences("ncm", MODE_PRIVATE);
+        int recCode = sp.getInt("upd_dl_code", 0);
+        if (recCode > 0 && recCode <= mine) {
+            new File(getCacheDir(), "YousjNCM-update.apk").delete();
+            sp.edit().remove("upd_dl_code").remove("upd_dl_size")
+                .remove("upd_dl_sha256").apply();
+        }
     }
 
     // ---- 保存/下载进度：点击瞬间先变状态，后台分块拷贝/下载时回调百分比 ----
